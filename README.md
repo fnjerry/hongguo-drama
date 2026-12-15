@@ -55,31 +55,30 @@ This project is an unofficial desktop client independently maintained by an indi
 
 ## Download & Install
 
-**Current Release: v9.3** (internal `9.3.0`, desktop build `9.3.1`).
+**Current release: v9.5** (internal `9.5.0`, desktop build `9.5.1`).
 
-Highlights in v9.3:
+Highlights in v9.5:
 
-- **Official website search restored (#240):** searches now run through a hidden same-origin website window so the official SDK supplies `msToken` and `a_bogus`; timeouts, response limits, and retry classification are enforced.
-- **Douyin QR login restored (#241):** the restricted website login window now permits only the official `open.douyin.com/platform/oauth/` authorization path while retaining the Hongguo-domain boundary.
-- **Search and account hardening:** the server falls back to signed `openhongguo` search, preserves pagination channels and 19-digit IDs, rejects duplicate episode numbers, and prevents partial favorite data from being modified.
-- **Network and file safety:** proxy credentials are no longer inherited by SDK child processes, custom sources use public-DNS direct connections, private/loopback covers are rejected, signed-search values cannot inject script, and download/NAS checks remain asynchronous and bounded.
+- **Immersive feed keeps fullscreen (#245):** switching to the Immersive Feed menu while the app is fullscreen now keeps fullscreen active instead of exiting fullscreen to resize bounds.
+- **Official favorites gateway resilience (#246):** reading official folders now uses lightweight list requests, shrinks detail page batches on HTTP 504/timeout, retries read-only requests across `fqnovel.com` edge hosts, preserves 19-digit `folder_id` values, keeps folder rows even when the cloud shelf errors, and clarifies load errors in the UI (write operations never retry).
+- **Linux / UOS AppImage playback reliability (#247):** Linux now defaults to the bundled WASM software decoder (still overridable in Decoder settings), detects zero-frame black-screen playback, falls back to software decoding if transcoding tools fail, and falls back to runnable system `ffmpeg`/`ffprobe` (with AppImage `LD_LIBRARY_PATH` sanitization and `libopenh264` fallback) when bundled Linux binaries cannot execute on older glibc systems such as UOS.
 - Four-platform builds remain GitHub Actions-only (unsigned/unnotarized macOS arm64 & x64, Windows x64, Linux x64 AppImage); the Release does not actively include source archives.
 
-| Platform | v9.3 Assets | Notes |
+| Platform | v9.5 Assets | Notes |
 |---|---|---|
-| **Apple Silicon Mac** (M1–M4, macOS 13+) | [DMG](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/Hongguo-9.3-mac-arm64.dmg) · [ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-mac-arm64.zip) | Cloud build (unsigned/unnotarized); see First Launch below |
-| **Intel Mac** (x64, macOS 13+) | [DMG](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/Hongguo-9.3-mac-x64.dmg) · [ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-mac-x64.zip) | Cloud build (unsigned/unnotarized); see First Launch below |
-| **Windows x64** | [Installer](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-win-x64-setup.exe) · [Portable EXE](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-win-x64.exe) · [Portable ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-win-x64.zip) | Cloud build; unsigned EXE |
-| **Linux x64** | [AppImage](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/hongguo-downloader-9.3-linux-x64.AppImage) | Cloud build; mark executable before running |
+| **Apple Silicon Mac** (M1–M4, macOS 13+) | [DMG](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/Hongguo-9.5-mac-arm64.dmg) · [ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-mac-arm64.zip) | Cloud build (unsigned/unnotarized); see First Launch below |
+| **Intel Mac** (x64, macOS 13+) | [DMG](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/Hongguo-9.5-mac-x64.dmg) · [ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-mac-x64.zip) | Cloud build (unsigned/unnotarized); see First Launch below |
+| **Windows x64** | [Installer](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-win-x64-setup.exe) · [Portable EXE](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-win-x64.exe) · [Portable ZIP](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-win-x64.zip) | Cloud build; unsigned EXE |
+| **Linux x64** | [AppImage](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/hongguo-downloader-9.5-linux-x64.AppImage) | Cloud build; mark executable before running |
 
-[v9.3 Release Page](https://github.com/jackotom/hongguo-drama/releases/tag/v9.3) · [SHA256](https://github.com/jackotom/hongguo-drama/releases/download/v9.3/SHA256SUMS.txt).
+[v9.5 Release Page](https://github.com/jackotom/hongguo-drama/releases/tag/v9.5) · [SHA256](https://github.com/jackotom/hongguo-drama/releases/download/v9.5/SHA256SUMS.txt).
 
 > **Android Phone APK / Android TV:** Please download from [N3urda/hongguoTV](https://github.com/N3urda/hongguoTV) (independently maintained).
 
 ### First Launch Tips
 
 > [!WARNING]
-> **macOS (v9.3 is unsigned / unnotarized)**
+> **macOS (v9.5 is unsigned / unnotarized)**
 >
 > macOS may report that the app is "damaged" or from an "unidentified developer" on first launch:
 > 1. Open the `.dmg` and drag the app into **Applications**.
@@ -92,7 +91,7 @@ Highlights in v9.3:
 | Platform | First Launch |
 |---|---|
 | **Windows** | If Microsoft Defender SmartScreen warns on the unsigned EXE, click **More info → Run anyway**. |
-| **Linux** | Make the AppImage executable and run it: `chmod +x hongguo-downloader-9.3-linux-x64.AppImage && ./hongguo-downloader-9.3-linux-x64.AppImage` |
+| **Linux** | Make the AppImage executable and run it: `chmod +x hongguo-downloader-9.5-linux-x64.AppImage && ./hongguo-downloader-9.5-linux-x64.AppImage` |
 
 ## Quick Start
 
@@ -117,7 +116,7 @@ All shortcuts can be customized in **Settings → Playback Shortcuts**.
 
 ## Preview
 
-![Hongguo Drama immersive feed](docs/screenshots/macos-v9.3-immersive.png)
+![Hongguo Drama immersive feed](docs/screenshots/macos-v9.4-immersive.png)
 
 ## FAQ
 

@@ -42,6 +42,21 @@ import {
   compatPrefetchKey,
 } from './playerHelpers.mjs';
 
+function requestMediaSync(media) {
+  if (!media?.online || media.syncId || !window.electronAPI?.setProgressSync
+      || typeof window.electronAPI.getAccountStatus !== 'function') return Promise.resolve(media?.syncId || '');
+  if (!media.syncPromise) {
+    media.syncPromise = window.electronAPI.getAccountStatus()
+      .then(result => {
+        media.syncId = result?.progress?.syncId || '';
+        return media.syncId;
+      })
+      .catch(() => '')
+      .finally(() => { media.syncPromise = null; });
+  }
+  return media.syncPromise;
+}
+
 /**
  * Player —— 内置播放器
  *
@@ -153,7 +168,13 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   // 兼容模式：本机解不了 HEVC 时转码为 H.264
   const [autoCompat, setAutoCompat] = useState(true);
   const [softwareDecode, setSoftwareDecode] = useState(() => {
-    try { return window.localStorage.getItem('hongguo:software-decode') === 'true'; } catch { return false; }
+    try {
+      const saved = window.localStorage.getItem('hongguo:software-decode');
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+      // Linux AppImage 使用官方 Electron 构建，多数发行版（如 UOS）缺少专有视频硬解/软解，默认启用内置 WASM 软件解码。
+      return window.electronAPI?.platform === 'linux';
+    } catch { return window.electronAPI?.platform === 'linux'; }
   });
   const [fastConversion, setFastConversion] = useState(false);
   const [compatMap, setCompatMap] = useState({});         // vidIndex -> 转码后 url
@@ -225,6 +246,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
   const loadedMediaRef = useRef(null);
   const autoCompatAttemptRef = useRef(null);
   const autoCompatExhaustedRef = useRef(null);
+  const autoSoftwareFallbackRef = useRef(null);
   const reconnectAttemptRef = useRef(null);
   const onlineSourceRef = useRef(null);
   const onlineRecoveryPlayedRef = useRef(null);
@@ -273,6 +295,26 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     if (media.syncId && media.lastReported !== seconds) {
       metadata.syncId = media.syncId;
       media.lastReported = seconds;
+    }
+    const onlineSync = media.online && window.electronAPI.setProgressSync;
+    if (onlineSync && media.syncId) media.pendingSync = null;
+    if (onlineSync && !media.syncId) {
+      const request = requestMediaSync(media);
+      if (force && seconds > 0) {
+        const snapshot = { seriesId: media.seriesId, vidIndex: media.vidIndex, seconds, duration: metadata.duration, ended: metadata.ended };
+        media.pendingSync = snapshot;
+        request.then(syncId => {
+          if (!syncId || media.pendingSync !== snapshot) return;
+          media.pendingSync = null;
+          window.electronAPI.savePlaybackPosition(snapshot.seriesId, snapshot.vidIndex, snapshot.seconds, {
+            duration: snapshot.duration, ended: snapshot.ended, syncId, syncOnly: true,
+          }).catch(() => {});
+        }).catch(() => {});
+      } else if (!force) {
+        request.then(syncId => {
+          if (syncId && loadedMediaRef.current === media && media.version === mediaVersion.current) persistPosition(true);
+        }).catch(() => {});
+      }
     }
     window.electronAPI.savePlaybackPosition(media.seriesId, media.vidIndex, seconds, metadata).catch(() => {});
   }, []);
@@ -779,6 +821,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     if (loadedMediaRef.current) pendingAutoplayRef.current = !loadedMediaRef.current.element.paused;
     persistPosition(true); holdVideoFrame(); videoRef.current?.pause(); loadedMediaRef.current = null;
     setSoftwareDecode(next);
+    if (next) {
+      setDecodeFailed(false);
+      setCompatError('');
+    }
     if (current?.status === 'completed' && (playbackError || decodeFailed || !usableLocal(current, String(activeSeriesId)))) {
       void retryPlayback(pendingAutoplayRef.current);
     }
@@ -1028,6 +1074,27 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
 
   const playableCount = episodes.filter((e) => e.status === 'completed').length;
 
+  const fallbackToSoftwareDecode = useCallback((vidIndex, reason) => {
+    if (mobile || stateRef.current.softwareDecode) return false;
+    const episodeKey = `${activeSeriesId}:${vidIndex}`;
+    if (autoSoftwareFallbackRef.current === episodeKey) return false;
+    autoSoftwareFallbackRef.current = episodeKey;
+    pendingSeekRef.current = currentPosition();
+    if (loadedMediaRef.current) pendingAutoplayRef.current = !loadedMediaRef.current.element.paused;
+    else pendingAutoplayRef.current = true;
+    persistPosition(true);
+    holdVideoFrame();
+    videoRef.current?.pause();
+    loadedMediaRef.current = null;
+    setCompatProgress(null);
+    setDecodeFailed(false);
+    setCompatError('');
+    setPlaybackError('');
+    setSoftwareDecode(true);
+    showToast(reason || '当前环境无法正常渲染视频画面，已自动切换为软件解码播放');
+    return true;
+  }, [activeSeriesId, currentPosition, holdVideoFrame, mobile, persistPosition, showToast]);
+
   /** 转码当前集为 H.264 后播放（解决本机无法解码 HEVC 的黑屏问题） */
   const startCompatPlay = useCallback(
     async (vidIndex, force = false, manual = false) => {
@@ -1094,6 +1161,11 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         } else {
           setCompatProgress(null);
           if (res?.code === 'MEDIA_TOO_LARGE') showToast(res.error);
+          if (!res?.cancelled && (res?.code === 'LOCAL_MEDIA_TOOL_ERROR'
+            || /未找到 ffmpeg|ffmpeg 退出码|无法启动|软件转码失败|转码产物校验未通过/i.test(String(res?.error || '')))
+            && fallbackToSoftwareDecode(vidIndex, '转码工具在当前环境不可用，已自动切换为软件解码播放')) {
+            return;
+          }
           if (autoCompat && !res?.cancelled && reconnectOnce()) return;
           const message = (res && res.error) || '转码失败';
           if (!res?.cancelled && onlineSourceRef.current === `${activeSeriesId}:${vidIndex}`) {
@@ -1118,13 +1190,15 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
         showToast('转码异常: ' + e.message);
       }
     },
-    [episodes, activeSeriesId, onlineQuality, autoCompat, showToast, currentPosition, persistPosition, holdVideoFrame, recoverOnlineFailure]
+    [episodes, activeSeriesId, onlineQuality, autoCompat, showToast, currentPosition, persistPosition, holdVideoFrame, recoverOnlineFailure, fallbackToSoftwareDecode]
   );
 
-  const tryAutoCompat = useCallback((vidIndex) => {
+  const tryAutoCompat = useCallback((vidIndex, { blackScreen = false } = {}) => {
     if (!autoCompat) return;
     const episodeKey = `${activeSeriesId}:${vidIndex}`;
+    const allowAutoSoftwareFallback = blackScreen || window.electronAPI?.platform === 'linux';
     if (autoCompatExhaustedRef.current === episodeKey) {
+      if (allowAutoSoftwareFallback && fallbackToSoftwareDecode(vidIndex)) return;
       setDecodeFailed(true);
       setCompatError('兼容转码后仍无法播放，建议开启“软件解码”或手动切换画质');
       return;
@@ -1135,13 +1209,14 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       if (stateRef.current.onlineQuality === 'auto' && reconnectOnceRef.current()) return;
       if (attempt.force) {
         autoCompatExhaustedRef.current = episodeKey;
+        if (allowAutoSoftwareFallback && fallbackToSoftwareDecode(vidIndex)) return;
         setDecodeFailed(true);
         setCompatError('兼容转码后仍无法播放，建议开启“软件解码”或手动切换画质');
       }
       return;
     }
     startCompatPlay(vidIndex, force);
-  }, [activeSeriesId, autoCompat, compatMap, startCompatPlay]);
+  }, [activeSeriesId, autoCompat, compatMap, startCompatPlay, fallbackToSoftwareDecode]);
 
   useEffect(() => {
     if (needsCompat && playbackRequested && !playbackError && !onlineProgress) tryAutoCompat(currentIndex);
@@ -1179,13 +1254,9 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     if (!activeRef.current || element.paused || media?.version !== mediaVersion.current || media.element !== element) return;
     // 先记录“这一集真的播起来了”，不要因为 canPlay/playbackVersion 的 React 状态晚一拍
     // 就永久跳过预取和断点保存；下面的解码判定仍要求状态已经对齐。
+    if (media.online) requestMediaSync(media);
     if (!media.played) {
       media.played = true;
-      if (isOnlinePlaying && window.electronAPI.setProgressSync) {
-        window.electronAPI.getAccountStatus().then(result => {
-          media.syncId = result.progress?.syncId;
-        }).catch(() => {});
-      }
       persistPosition(true);
     }
     if (playbackVersion !== mediaVersion.current || !canPlay) return;
@@ -1200,10 +1271,15 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     decodeTimer.current = setTimeout(() => {
       if (version !== mediaVersion.current) return;
       const v = videoRef.current;
-      if (!v) return;
-      if (v.videoWidth === 0 && !v.paused && v.currentTime > 0.3) {
+      if (!v || v.paused) return;
+      const noDimensions = v.videoWidth === 0 && v.currentTime > 0.3;
+      const noRenderedFrames = !stateRef.current.softwareDecode && !softwareStream
+        && v.readyState >= 2 && v.currentTime > 1.5
+        && typeof v.getVideoPlaybackQuality === 'function'
+        && Number(v.getVideoPlaybackQuality()?.totalVideoFrames) === 0;
+      if (noDimensions || noRenderedFrames) {
         setDecodeFailed(true);
-        if (!reportHardwareDecodeFailure()) tryAutoCompat(idx);
+        if (!reportHardwareDecodeFailure()) tryAutoCompat(idx, { blackScreen: true });
       }
     }, 2600);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1737,7 +1813,7 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
     const skip = seriesSkipSettingsRef.current.seriesId === seriesId
       ? seriesSkipSettingsRef.current.value
       : readSeriesSkipSettings(seriesId);
-    loadedMediaRef.current = {
+    const media = {
       element: v,
       seriesId: activeSeriesId,
       vidIndex: currentIndex,
@@ -1745,7 +1821,10 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
       played: false,
       outroTriggered: false,
       skip,
+      online: !!isOnlinePlaying,
     };
+    loadedMediaRef.current = media;
+    if (media.online) requestMediaSync(media);
     v.defaultPlaybackRate = playbackRateRef.current;
     v.playbackRate = playbackRateRef.current;
     const requestedSeek = Math.max(0, Number(pendingSeekRef.current) || 0);
@@ -2608,6 +2687,8 @@ function Player({ target, onNavigate, onSeriesSelected, onFloatingChange, active
             <div className="player-placeholder-actions">
               <button className="btn btn-primary" onClick={retryUserPlayback}>{t("重试本集")}</button>
               <button className="btn btn-outline" onClick={() => startOnlinePlay(currentIndex, undefined, true)}>{t("重新连接片源")}</button>
+              {!mobile && !softwareDecode && <button className="btn btn-outline" onClick={() => changeDecoder('software')}>
+                {t("开启软件解码")}</button>}
               {!mobile && <button className="btn btn-outline" onClick={() => startCompatPlay(currentIndex, true, true)}>
                 <Zap size={15} />{t("重新转码后播放")}</button>}
               <button className="btn btn-outline" onClick={() => onNavigate?.('settings')}>{t("播放设置")}</button>
