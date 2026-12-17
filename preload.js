@@ -73,6 +73,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   rollbackSourcePack: () => ipcRenderer.invoke('rollback-source-pack'),
   getPlaybackSourceOrder: () => ipcRenderer.invoke('get-playback-source-order'),
   setPlaybackSourceOrder: order => ipcRenderer.invoke('set-playback-source-order', order),
+  testPlaybackSource: sourceId => ipcRenderer.invoke('test-playback-source', sourceId),
   onSourcePackStatus: cb => {
     const listener = (_event, status) => cb(status);
     ipcRenderer.on('source-pack-status', listener);
@@ -240,6 +241,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   logoutAccount: () => ipcRenderer.invoke('logout-account'),
   getAccountHistory: (options) => ipcRenderer.invoke('get-account-history', options),
   getAccountFavorites: () => ipcRenderer.invoke('get-account-favorites'),
+  getAccountFolderFavorites: (folderId, folderName) => ipcRenderer.invoke('get-account-folder-favorites', folderId, folderName),
   setAccountFavorite: (seriesId, favorite) => ipcRenderer.invoke('set-account-favorite', seriesId, favorite),
   moveAccountFavorite: (options) => ipcRenderer.invoke('move-account-favorite', options),
   createAccountFolder: (name) => ipcRenderer.invoke('create-account-folder', name),

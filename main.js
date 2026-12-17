@@ -59,7 +59,7 @@ const { localMediaEnv } = require('./src/native/child-env');
 const { safeErrorText, sanitizeLogValue, sanitizeIpcValue } = require('./src/native/error-text');
 const { createIpcBoundary } = require('./src/native/ipc-boundary');
 const { createMediaStreamCache, parseByteRange } = require('./src/native/media-stream-cache');
-const { saveOfflineExtras, loadOfflineExtras, relinkDownloadTasks } = require('./src/native/offline-extras');
+const { hasOfflineExtras, loadOfflineExtras, relinkDownloadTasks } = require('./src/native/offline-extras');
 const { createSqliteStore } = require('./src/native/sqlite-store');
 const { diagnoseLocalPlay, fixLoopbackProxy, openFirewallSettings } = require('./src/native/diagnostics');
 const mediaStreamCache = createMediaStreamCache();
@@ -280,7 +280,8 @@ function getDefaultSettings() {
     download_quality: 'auto',
     download_metadata: false,
     custom_sources: [],
-    playback_source_order: ['openhongguo', 'sdk', 'app', 'web'],
+    playback_source_order: [...playbackSourceOrder.DEFAULT_USER_SOURCE_ORDER],
+    playback_disabled_sources: [...playbackSourceOrder.DEFAULT_USER_DISABLED_SOURCES],
     // 看完一集后自动删除本地文件（边看边清，避免占用磁盘）
     auto_delete_watched: false,
     // 兼容模式：本机无法解码 HEVC 时自动转码为 H.264（解决「黑屏有声」）
@@ -518,7 +519,11 @@ function rebuildSeriesRegistryFromTasks() {
 function saveDownloadTasks() {
   invalidateSeriesProgress();
   const serializable = downloadTasks.map((task) => {
-    const { cancelSource, writer, ...rest } = task;
+    const rest = {};
+    for (const [key, value] of Object.entries(task)) {
+      if (key === 'cancelSource' || key === 'writer' || key === '_releaseNetworkSlot' || typeof value === 'function') continue;
+      rest[key] = value;
+    }
     if (rest.error) rest.error = safeErrorText(rest.error);
     return rest;
   });
@@ -664,17 +669,41 @@ function pumpQueue() {
   }
 }
 
+let activePostProcessing = 0;
+const MAX_CONCURRENT_POST_PROCESSING = 4;
+
 async function runTask(task) {
   const destination = task.savePath;
+  let slotReleased = false;
+  let postSlotHeld = false;
+  const releaseNetworkSlot = () => {
+    if (slotReleased) return;
+    if (activePostProcessing >= MAX_CONCURRENT_POST_PROCESSING) return;
+    slotReleased = true;
+    postSlotHeld = true;
+    activePostProcessing++;
+    if (/^\d{1,30}$/.test(String(task.hongguoInfo?.vid || ''))) {
+      const gap = task.sourceProvider === 'app_race' ? 150 : 1000;
+      hongguoDownloadReadyAt = Math.max(hongguoDownloadReadyAt, Date.now() + gap);
+    }
+    activeDownloads = Math.max(0, activeDownloads - 1);
+    pumpQueue();
+  };
   try {
-    await executeDownload(task);
+    await executeDownload(task, { releaseNetworkSlot });
   } catch (error) {
     console.error('[Download Queue] 下载失败:', error);
   } finally {
-    if (/^\d{1,30}$/.test(String(task.hongguoInfo?.vid || ''))) {
-      hongguoDownloadReadyAt = Math.max(hongguoDownloadReadyAt, Date.now() + 1000);
+    if (postSlotHeld) {
+      activePostProcessing = Math.max(0, activePostProcessing - 1);
     }
-    activeDownloads--;
+    if (!slotReleased) {
+      if (/^\d{1,30}$/.test(String(task.hongguoInfo?.vid || ''))) {
+        const gap = task.sourceProvider === 'app_race' ? 150 : 1000;
+        hongguoDownloadReadyAt = Math.max(hongguoDownloadReadyAt, Date.now() + gap);
+      }
+      activeDownloads = Math.max(0, activeDownloads - 1);
+    }
     runningDownloads.delete(task.id);
     runningDownloadPaths.delete(destination);
     downloadRuns.delete(task.id);
@@ -706,14 +735,14 @@ let sourceRejectionStreak = 0;
 function isTransientRegistrationFailure(error) {
   const app = error?.code === 'DEVICE_REGISTRATION_FAILED' ? error
     : error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
-      ? error.sources.find(item => item.source === 'app') : null;
+      ? error.sources.find(item => item.source === 'app' || item.source === 'app_race') : null;
   return /^(?:TIMEOUT|NETWORK_ERROR|HTTP_(?:408|5\d\d))$/.test(app?.registrationFailure || '');
 }
 
 function isDownloadSourceRejection(error) {
   if (error?.code === 'DEVICE_REGISTRATION_FAILED') return !isTransientRegistrationFailure(error);
   return error?.code === 'SOURCE_UNAVAILABLE' && Array.isArray(error.sources)
-    && error.sources.some(item => item.source === 'app'
+    && error.sources.some(item => (item.source === 'app' || item.source === 'app_race')
       && /^(?:DEVICE_REGISTRATION_FAILED|HTTP_(?:403|429))$/.test(item.code));
 }
 
@@ -865,9 +894,9 @@ function resumeAllTasks() {
 }
 
 // ===== 下载分发 =====
-async function executeDownload(task) {
+async function executeDownload(task, options = {}) {
   if (task.type === 'hongguo') {
-    await executeHongguoDownload(task);
+    await executeHongguoDownload(task, options);
     return;
   }
   throw new Error('未知任务类型: ' + task.type);
@@ -959,7 +988,7 @@ async function completeNasExports(task) {
   return warnings;
 }
 
-async function executeHongguoDownload(task) {
+async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
   const { id, hongguoInfo, filename } = task;
   const { vid, series_title } = hongguoInfo || {};
   const source = axios.CancelToken.source();
@@ -1130,24 +1159,27 @@ async function executeHongguoDownload(task) {
         await publishDownloadFile(tmpPath,finalPath);
         return;
       }
-      const response = await requestMedia(playInfo, { cancelToken: source.token });
-      source.token.throwIfRequested();
-      const totalLength = Number(response.headers['content-length']) || 0;
-      task.totalBytes = totalLength;
-      writer = fs.createWriteStream(tmpPath); task.writer = writer;
-      let received = 0, lastProgress = 0;
-      response.data.on('data', chunk => {
-        received += chunk.length; task.receivedBytes = received;
-        task.progress = totalLength ? Math.min(99, Math.floor(received / totalLength * 100)) : 0;
-        if (Date.now() - lastProgress >= 150 || received === totalLength) {
-          sendToRenderer('download-progress', { id, progress: task.progress, receivedBytes: received, totalBytes: totalLength });
-          lastProgress = Date.now();
-        }
+      const { downloadMediaToFile } = require('./src/native/parallel-download');
+      const transfer = await downloadMediaToFile({
+        playInfo,
+        tmpPath,
+        requestMedia,
+        cancelToken: source.token,
+        onWriter: (w) => { writer = w; task.writer = w; },
+        onProgress: ({ receivedBytes: rec, totalBytes: tot }) => {
+          task.receivedBytes = rec;
+          task.totalBytes = tot;
+          task.progress = tot ? Math.min(99, Math.floor(rec / tot * 100)) : 0;
+          sendToRenderer('download-progress', { id, progress: task.progress, receivedBytes: rec, totalBytes: tot });
+        },
       });
-      // pipeline rejects on either side and destroys both streams (including abrupt CDN close).
-      await pipeline(response.data, writer);
       source.token.throwIfRequested();
+      const received = transfer.receivedBytes;
+      const totalLength = transfer.totalBytes;
       if (!received || (totalLength && received !== totalLength)) throw mediaTransferError('视频下载不完整，请重试');
+      // Network transfer finished; release download slot so the next episode starts immediately
+      // while decryption / ffprobe verification / publish runs in the post-processing pipeline.
+      releaseNetworkSlot?.();
       if (playInfo.contentKey || playInfo.codec === 'bytevc2') {
         const decodedPath = temporary.output;
         try {
@@ -1210,25 +1242,10 @@ async function executeHongguoDownload(task) {
     task.status = 'completed'; task.progress = 100; task.endTime = Date.now();
     delete task.sourceRetries; delete task.sourceRetryLimit;
     if (task.qualityNotice) task.qualityNotice = task.qualityNotice.replace('正在下载', '已下载');
+    const extras = hasOfflineExtras(finalPath);
+    task.hasDanmaku = extras.hasDanmaku;
+    task.hasComments = extras.hasComments;
     saveDownloadTasks(); sendToRenderer('download-completed', { id, path: finalPath, actualQuality: task.actualQuality, qualityNotice: task.qualityNotice || '' });
-    if (getCurrentSettings().download_save_extras !== false && hongguoInfo?.series_id && vid) {
-      Promise.allSettled([
-        fetchDanmaku({ seriesId: hongguoInfo.series_id, vid, limit: 200 }),
-        fetchEpisodeComments({ seriesId: hongguoInfo.series_id, vid, limit: 100 }),
-      ]).then(async ([dmRes, cmRes]) => {
-        const danmaku = dmRes.status === 'fulfilled' && dmRes.value?.success ? dmRes.value.items : null;
-        const comments = cmRes.status === 'fulfilled' && cmRes.value?.success ? cmRes.value.items : null;
-        if (!danmaku?.length && !comments?.length) return;
-        const saved = await saveOfflineExtras(finalPath, {
-          danmaku,
-          comments,
-          meta: { vid: String(vid), seriesId: String(hongguoInfo.series_id), vidIndex: hongguoInfo.vid_index },
-        });
-        task.hasDanmaku = saved.hasDanmaku;
-        task.hasComments = saved.hasComments;
-        saveDownloadTasks();
-      }).catch(() => {});
-    }
   } catch (error) {
     if (writer && !writer.destroyed) writer.destroy();
     task.qualityNotice = '';
@@ -4366,7 +4383,7 @@ ipcMain.handle('prepare-online-play', async (event, payload) => {
           const prepared = await withMediaRecovery(sourceVid,seriesId,{playInfo:checkedPlayInfo,quality,allowLowerQuality,
             preferH264:preferH264 === true,
             content_type:contentType,sdkPriority:true,force,signal:controller.signal},async playInfo => {
-            const entry = {quality,codec:playInfo.codec === 'bytevc2' ? 'h264' : playInfo.codec || '',size:0,lastUsed:Date.now(),seriesId:String(seriesId||''),vidIndex:Number(vidIndex)||0};
+            const entry = {quality,codec:playInfo.codec === 'bytevc2' ? 'h264' : playInfo.codec || '',playSource:playInfo.source || '',size:0,lastUsed:Date.now(),seriesId:String(seriesId||''),vidIndex:Number(vidIndex)||0};
             if (needsMp4Remux(playInfo)) await prepareHlsEntry(playInfo,entry,controller.signal,received => progress(received,0));
             else if (!prefetch && !playInfo.spadeA && !playInfo.contentKey && playInfo.codec !== 'bytevc2') return {...entry,playInfo};
             else {
@@ -4380,7 +4397,7 @@ ipcMain.handle('prepare-online-play', async (event, payload) => {
           prepared.lastUsed = Date.now();
           // Every waiter owns the finished file before eviction can remove its cache entry.
           for (const active of onlineSessions.values()) if (active.job === job) active.entry = {...prepared};
-          if (prepared.complete && onlinePreparing.get(key) === job) { onlineCache.set(key,prepared); trimOnlineCache(); }
+          if (prepared.complete && prepared.playSource !== 'web' && onlinePreparing.get(key) === job) { onlineCache.set(key,prepared); trimOnlineCache(); }
           return prepared;
         })().finally(() => { if (onlinePreparing.get(key) === job) onlinePreparing.delete(key); }));
         onlinePreparing.set(key, job);
@@ -4392,7 +4409,7 @@ ipcMain.handle('prepare-online-play', async (event, payload) => {
     if (!onlineSessions.has(streamId)) throw new Error('已取消播放');
     session.entry = { ...entry }; entry.lastUsed = Date.now();
     return { success: true, url: `${STREAM_SCHEME}://play/${streamId}`, streamId, size: entry.size,
-      cached, streaming: !!entry.playInfo, codec: entry.codec || '' };
+      cached, streaming: !!entry.playInfo, codec: entry.codec || '', playSource: entry.playSource || '' };
   } catch (error) {
     releaseOnlineSession(streamId);
     return { success: false, error: error.message, code: error.code,
@@ -5373,7 +5390,22 @@ ipcMain.handle('hongguo-download-batch', async (event, payload) => {
         const title = sanitizeFolderName(seriesTitle) || '红果短剧';
         return exportSeriesText({ seriesId: String(seriesId), seriesTitle, episodes: destinations, kinds,
           reviewsPath: path.join(path.dirname(destinations[0].savePath), `${title}.reviews.json`), check });
-      }).then(result => sendToRenderer('text-export-done', { ...result, requestId, seriesId, kinds }))
+      }).then(result => {
+        let updated = false;
+        for (const ep of episodes) {
+          const task = downloadTasks.find(item => String(item.hongguoInfo?.series_id) === String(seriesId)
+            && String(item.hongguoInfo?.vid) === String(ep.vid));
+          if (!task?.savePath) continue;
+          const extras = hasOfflineExtras(task.savePath);
+          if (task.hasDanmaku !== extras.hasDanmaku || task.hasComments !== extras.hasComments) {
+            task.hasDanmaku = extras.hasDanmaku;
+            task.hasComments = extras.hasComments;
+            updated = true;
+          }
+        }
+        if (updated) saveDownloadTasks();
+        sendToRenderer('text-export-done', { ...result, requestId, seriesId, kinds });
+      })
         .catch(error => sendToRenderer('text-export-done', {
           requestId, seriesId, kinds, failed: true, error: String(error?.message || error),
         }));
@@ -5463,7 +5495,7 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
-const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
+const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'download_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
 
 function normalizeTextExportKinds(value) {
   return { danmaku: value?.danmaku === true, comments: value?.comments === true, reviews: value?.reviews === true };
@@ -5507,7 +5539,13 @@ function applyEditableSettings(current, incoming) {
   if (Object.prototype.hasOwnProperty.call(source, 'stealth_wake_region')) merged.stealth_wake_region = validateStealthWakeRegion(source.stealth_wake_region);
   if (Object.prototype.hasOwnProperty.call(source, 'export_text')) merged.export_text = normalizeTextExportKinds(source.export_text);
   if (Object.prototype.hasOwnProperty.call(source, 'playback_source_order')) {
-    merged.playback_source_order = playbackSourceOrder.normalizeSourceOrder(source.playback_source_order);
+    merged.playback_source_order = playbackSourceOrder.normalizeUserSourceOrder(source.playback_source_order);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'playback_disabled_sources')) {
+    merged.playback_disabled_sources = playbackSourceOrder.normalizeDisabledSources(
+      source.playback_disabled_sources,
+      merged.playback_source_order,
+    );
   }
   if (source.clear_proxy_password === true) merged.proxy_password = '';
   else if (typeof source.proxy_password === 'string' && source.proxy_password.length > 0) merged.proxy_password = source.proxy_password;
@@ -5519,17 +5557,132 @@ function applyEditableSettings(current, incoming) {
 ipcMain.handle('get-settings', async () => settingsForRenderer(getCurrentSettings()));
 ipcMain.handle('get-playback-source-order', () => ({
   success: true,
-  order: playbackSourceOrder.getSourceOrder(),
+  order: playbackSourceOrder.normalizeUserSourceOrder(playbackSourceOrder.getSourceOrder()),
+  disabled: playbackSourceOrder.getDisabledSources(),
+  locked: [...playbackSourceOrder.LOCKED_SOURCE_IDS],
   availability: { sdk: sdkPlaybackAvailable() },
 }));
 ipcMain.handle('set-playback-source-order', async (_event, value) => {
   try {
-    const order = playbackSourceOrder.normalizeSourceOrder(value);
-    store.saveSettings({ ...getCurrentSettings(), playback_source_order: order });
+    const current = getCurrentSettings();
+    const isPayload = value && typeof value === 'object' && !Array.isArray(value);
+    const rawOrder = isPayload
+      ? (Object.prototype.hasOwnProperty.call(value, 'order') ? value.order : current.playback_source_order)
+      : value;
+    const rawDisabled = isPayload && Object.prototype.hasOwnProperty.call(value, 'disabled')
+      ? value.disabled
+      : current.playback_disabled_sources;
+    const order = playbackSourceOrder.normalizeUserSourceOrder(rawOrder);
+    const disabled = playbackSourceOrder.normalizeDisabledSources(rawDisabled, order);
+    store.saveSettings({
+      ...current,
+      playback_source_order: order,
+      playback_disabled_sources: disabled,
+    });
     playbackSourceOrder.setSourceOrder(order);
-    return { success: true, order, availability: { sdk: sdkPlaybackAvailable() } };
+    playbackSourceOrder.setDisabledSources(disabled);
+    return {
+      success: true,
+      order,
+      disabled,
+      locked: [...playbackSourceOrder.LOCKED_SOURCE_IDS],
+      availability: { sdk: sdkPlaybackAvailable() },
+    };
   } catch (error) {
     return { success: false, error: error.message };
+  }
+});
+
+let playbackTestSampleCache = null;
+async function pickPlaybackTestSample() {
+  if (playbackTestSampleCache && playbackTestSampleCache.expiresAt > Date.now()) {
+    return playbackTestSampleCache;
+  }
+  const loaders = [
+    () => require('./src/native/hongguo-app-catalog').browseList({ source: 'hongguo', category: 'hot-drama', page: 1 }),
+    () => require('./src/native/hongguo-app-catalog').browseList({ source: 'hongguo', category: 'real-drama', page: 1 }),
+    () => require('./src/native/catalog').browseList({
+      source: 'hongguo',
+      category: 'hot-drama',
+      page: 1,
+      allowTrustedDns: resolveProxyConfig(getCurrentSettings()).mode === 'direct',
+    }),
+  ];
+  let candidates = [];
+  for (const load of loaders) {
+    try {
+      const res = await load();
+      const list = Array.isArray(res?.results) ? res.results : [];
+      candidates = list.filter(item => /^\d{4,30}$/.test(String(item?.series_id || ''))).slice(0, 5);
+      if (candidates.length > 0) break;
+    } catch (_) {}
+  }
+  for (const item of candidates) {
+    const sid = String(item.series_id);
+    try {
+      const detail = await hongguo.fetchEpisodeList(sid);
+      const episodes = Array.isArray(detail) ? detail : (Array.isArray(detail?.episodes) ? detail.episodes : []);
+      const ep = episodes.find(e => e?.vid && !e.locked) || episodes[0];
+      if (ep?.vid) {
+        playbackTestSampleCache = {
+          seriesId: sid,
+          vid: String(ep.vid),
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        };
+        return playbackTestSampleCache;
+      }
+    } catch (_) {}
+  }
+  return null;
+}
+
+ipcMain.handle('test-playback-source', async (_event, rawSourceId) => {
+  const sourceId = String(rawSourceId || '').trim();
+  if (!playbackSourceOrder.SOURCE_IDS.includes(sourceId)) {
+    return { success: false, ok: false, error: '不支持的取源类型' };
+  }
+  if (proxyStartupFallback) {
+    return { success: true, ok: false, source: sourceId, elapsedMs: 0, error: '网络代理配置无效，请先修复或关闭代理' };
+  }
+  const startedAt = Date.now();
+  try {
+    const sample = await pickPlaybackTestSample();
+    if (!sample) {
+      return { success: true, ok: false, source: sourceId, elapsedMs: Date.now() - startedAt, error: '无法获取测试剧集样本，请检查网络连接' };
+    }
+    const result = await hongguo.fetchPlayUrlSingle(sample.vid, sample.seriesId, {
+      quality: 'auto',
+      sourceOrder: [sourceId],
+      strictSourceOrder: true,
+      bypassCache: true,
+      sdkFresh: sourceId === 'sdk',
+    });
+    const elapsedMs = Date.now() - startedAt;
+    if (result?.url) {
+      const shortSide = result.width && result.height ? Math.min(Number(result.width), Number(result.height)) : 0;
+      return {
+        success: true,
+        ok: true,
+        source: sourceId,
+        elapsedMs,
+        quality: result.quality || (shortSide > 0 ? `${shortSide}P` : ''),
+      };
+    }
+    return {
+      success: true,
+      ok: false,
+      source: sourceId,
+      elapsedMs,
+      error: safeErrorText(result?.error || '暂未取得有效片源'),
+    };
+  } catch (error) {
+    return {
+      success: true,
+      ok: false,
+      source: sourceId,
+      elapsedMs: Date.now() - startedAt,
+      error: safeErrorText(error, '测试取源失败'),
+    };
   }
 });
 
@@ -5561,7 +5714,8 @@ async function saveSettings(settings) {
     latest.download_quality = merged.download_quality;
     try {
       store.saveSettings(latest, { clearProxyPassword: settings?.clear_proxy_password === true && !String(settings?.proxy_password || '') });
-      playbackSourceOrder.setSourceOrder(latest.playback_source_order);
+      playbackSourceOrder.setSourceOrder(playbackSourceOrder.normalizeUserSourceOrder(latest.playback_source_order));
+      playbackSourceOrder.setDisabledSources(latest.playback_disabled_sources);
     }
     catch (error) {
       if (hasPassthroughChange && typeof desktopUx !== 'undefined') {
@@ -6298,7 +6452,15 @@ ipcMain.handle('get-episode-danmaku', async (_event, options) => {
 ipcMain.handle('diagnose-local-play', async () => {
   try {
     let ffmpegInfo = null;
-    try { ffmpegInfo = resolveFfmpeg(); } catch (_) {}
+    try {
+      const ffmpegPath = resolveFfmpeg('ffmpeg');
+      if (ffmpegPath) {
+        const isBundled = (process.resourcesPath && ffmpegPath.startsWith(process.resourcesPath))
+          || ffmpegPath.includes('app.asar.unpacked')
+          || ffmpegPath.includes(`${path.sep}bin${path.sep}`);
+        ffmpegInfo = { ffmpeg: ffmpegPath, source: isBundled ? '内置组件' : '系统环境' };
+      }
+    } catch (_) {}
     let gpuStatus = {};
     try { gpuStatus = app.getGPUFeatureStatus?.() || {}; } catch (_) {}
     return await diagnoseLocalPlay({
@@ -6879,7 +7041,8 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     registerStreamProtocol();
     registerLocalProtocol();
     const settings = getCurrentSettings();
-    playbackSourceOrder.setSourceOrder(settings.playback_source_order);
+    playbackSourceOrder.setSourceOrder(playbackSourceOrder.normalizeUserSourceOrder(settings.playback_source_order));
+    playbackSourceOrder.setDisabledSources(settings.playback_disabled_sources);
 
     bossKey.start();
     desktopUx.start();
