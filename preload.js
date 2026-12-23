@@ -167,6 +167,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // 兼容模式（HEVC -> H.264 转码，解决「黑屏有声」）
   transcodeForPlayback: (payload) => ipcRenderer.invoke('transcode-for-playback', payload),
   promoteTranscodeForPlayback: (payload) => ipcRenderer.invoke('promote-transcode-for-playback', payload),
+  prepareGroupMovie: payload => ipcRenderer.invoke('prepare-group-movie', payload),
+  releaseGroupMovie: id => ipcRenderer.invoke('release-group-movie', id),
   checkCompatCache: (payload) => ipcRenderer.invoke('check-compat-cache', payload),
   cancelTranscodeForPlayback: (payload) => ipcRenderer.invoke('cancel-transcode-for-playback', payload),
   compatCacheStatus: () => ipcRenderer.invoke('compat-cache-status'),
@@ -287,6 +289,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 一键合并
   getFfmpegStatus: () => ipcRenderer.invoke('get-ffmpeg-status'),
+  inspectMergeSeries: (seriesId) => ipcRenderer.invoke('inspect-merge-series', seriesId),
   mergeSeries: (seriesId, outputName, options) => ipcRenderer.invoke('merge-series', seriesId, outputName, options),
   cancelMerge: (id) => ipcRenderer.invoke('cancel-merge', id),
   getMergeTasks: () => ipcRenderer.invoke('get-merge-tasks'),
