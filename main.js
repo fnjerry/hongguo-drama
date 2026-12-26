@@ -970,6 +970,9 @@ function pauseAllTasks() {
  */
 function resumeAllTasks() {
   let count = 0;
+  const currentDownloadCodec = typeof normalizeDownloadCodec === 'function'
+    ? normalizeDownloadCodec(getCurrentSettings().download_codec)
+    : 'h264';
   const changed = downloadTasks.filter((task) => task.status === 'stopped' || task.status === 'failed' || task.status === 'pending'
     || (task.status === 'completed' && !hasCompleteTaskFile(task)));
   const snapshot = snapshotQueueTasks(changed);
@@ -977,6 +980,7 @@ function resumeAllTasks() {
     clearSourceRetry(task);
     repairTaskDestination(task);
     task.status = 'pending';
+    task.downloadCodec = currentDownloadCodec;
     task.progress = 0;
     task.receivedBytes = 0;
     task.totalBytes = 0;
@@ -1110,8 +1114,11 @@ async function verifyDownloadQuality(file, quality, existing = false, verifyDeco
 }
 
 async function publishDownloadFile(temporary, destination) {
-  // A hard link would change the final file's ctime when deferred temporary cleanup runs.
-  await fsp.copyFile(temporary, destination, fs.constants.COPYFILE_EXCL);
+  // Prefer copy-on-write clone (APFS/Btrfs/XFS) to avoid rewriting the entire video file;
+  // libuv automatically falls back to standard copy on filesystems without reflink support.
+  // Unlike a hard link, a COW clone keeps an independent inode/ctime when temporary cleanup runs.
+  const flags = fs.constants.COPYFILE_EXCL | (fs.constants.COPYFILE_FICLONE || 0);
+  await fsp.copyFile(temporary, destination, flags);
 }
 
 async function completeNasExports(task) {
@@ -1137,6 +1144,22 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
   const source = axios.CancelToken.source();
   task.cancelSource = source;
   let tmpPath, writer, temporary, finalPath;
+  const cleanupTemporary = async ({ persist = false } = {}) => {
+    if (!temporary) return;
+    const current = temporary;
+    temporary = null;
+    const result = await current.cleanup().catch(() => null);
+    if (!result?.missing) {
+      console.warn('下载临时文件未清理完毕，已保留身份记录供后续安全清理');
+      return;
+    }
+    if (Array.isArray(task.temporaryDownloads)) {
+      task.temporaryDownloads = task.temporaryDownloads.filter(record => record !== current.record);
+    }
+    if (persist) {
+      try { saveDownloadTasks(); } catch (_) { /* The stored receipt remains recoverable on restart. */ }
+    }
+  };
   const numeric = /^\d{1,30}$/.test(String(vid));
   const preferV8 = numeric;
   try {
@@ -1464,6 +1487,7 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
     const extras = hasOfflineExtras(finalPath);
     task.hasDanmaku = extras.hasDanmaku;
     task.hasComments = extras.hasComments;
+    await cleanupTemporary({ persist: false });
     saveDownloadTasks(); sendToRenderer('download-completed', { id, path: finalPath, actualQuality: task.actualQuality, qualityNotice: task.qualityNotice || '' });
   } catch (error) {
     if (writer && !writer.destroyed) writer.destroy();
@@ -1474,6 +1498,7 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
         task.fileIdentity = readFileIdentity(finalPath);
         task.status = 'completed'; task.progress = 100; task.endTime = Date.now();
         delete task.error; delete task.sourceRetries; delete task.sourceRetryLimit;
+        await cleanupTemporary({ persist: false });
         saveDownloadTasks();
         sendToRenderer('download-completed', { id, path: finalPath, actualQuality: task.actualQuality, qualityNotice: task.qualityNotice || '' });
         return;
@@ -1518,16 +1543,10 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
       sendToRenderer('download-failed', { id, error: task.error, retryAt: task.retryAt || null,
         sourceRetries: task.sourceRetries || 0, sourceRetryLimit: task.sourceRetryLimit || 3, qualityNotice: '' });
     }
+    await cleanupTemporary({ persist: false });
     saveDownloadTasks();
   } finally {
-    if (temporary) {
-      const result = await temporary.cleanup().catch(() => null);
-      if (!result?.missing) console.warn('下载临时文件未清理完毕，已保留身份记录供后续安全清理');
-      if (result?.missing) {
-        task.temporaryDownloads = task.temporaryDownloads.filter(record => record !== temporary.record);
-        try { saveDownloadTasks(); } catch (_) { /* The stored receipt remains recoverable on restart. */ }
-      }
-    }
+    await cleanupTemporary({ persist: true });
     if (task.cancelSource === source) delete task.cancelSource;
     if (task.writer === writer) delete task.writer;
   }
@@ -2498,7 +2517,17 @@ async function searchAtSourcePage(keyword, options = {}) {
 ipcMain.handle('search-series', async (event, keyword, options = {}) => {
   try {
     const deadline = Date.now() + 20000;
-    return await seriesSearch.searchSeries(keyword, (kw, call) => searchAtSource(kw, { ...options, deadline, ...(call || {}) }), [], { deadline });
+    const source = options?.source || 'hongguo';
+    const appSearch = source === 'hongguo' && options?.appSearch !== false ? require('./src/native/hongguo-app-search') : null;
+    const expandSeasons = typeof appSearch?.fetchSeriesSeasons === 'function'
+      ? (seriesId, opts) => appSearch.fetchSeriesSeasons(seriesId, opts)
+      : null;
+    return await seriesSearch.searchSeries(
+      keyword,
+      (kw, call) => searchAtSource(kw, { ...options, deadline, ...(call || {}) }),
+      [],
+      { deadline, expandSeasons }
+    );
   } catch (error) {
     console.error('[Search] 失败:', error.message);
     return { success: false, error: error.message };
@@ -2520,9 +2549,14 @@ ipcMain.handle('find-series-sequels', async (_event, seriesId, options = {}) => 
   if (!entry) return { success: false, results: [], error: '未找到该剧档案，请先打开剧集详情。' };
   const deadline = Date.now() + 22000;
   const direction = options?.direction === 'prev' ? 'prev' : options?.direction === 'all' ? 'all' : 'next';
+  const entrySource = watchHistory.sourceOf(String(entry.series_id));
+  const appSearch = entrySource === 'hongguo' ? require('./src/native/hongguo-app-search') : null;
+  const expandSeasons = typeof appSearch?.fetchSeriesSeasons === 'function'
+    ? (id, opts) => appSearch.fetchSeriesSeasons(id, opts)
+    : null;
   return seriesSearch.findSeriesSequels(entry, seriesRegistry.filter(item => !item.forgotten),
-    (kw, call) => searchAtSource(kw, { source: watchHistory.sourceOf(String(entry.series_id)), deadline, ...(call || {}) }),
-    { localOnly: options?.localOnly === true, direction, deadline });
+    (kw, call) => searchAtSource(kw, { source: entrySource, deadline, ...(call || {}) }),
+    { localOnly: options?.localOnly === true, direction, deadline, expandSeasons });
 });
 
 // 搜索选中某部剧后，拉取完整分集并登记档案
@@ -2656,13 +2690,21 @@ function rescanDownloadsFromDisk() {
       if (existing.has(f.vid_index)) continue;
       const ep = (s.episodes || []).find((e) => Number(e.vid_index) === f.vid_index);
       let size = 0;
-      try { size = fs.statSync(f.path).size; } catch (_) {}
+      let endTime = Date.now();
+      let fileIdentity;
+      try {
+        const stat = fs.statSync(f.path);
+        size = stat.size;
+        endTime = Math.round(stat.mtimeMs || Date.now());
+        fileIdentity = readFileIdentity(f.path);
+      } catch (_) {}
       downloadTasks.unshift({
         id: 'rescanned_' + randomUUID(),
         batchId: 'rescanned',
         savePath: f.path,
         customDir: scanned.dir,
         directoryIdentity: readDirectoryIdentity(path.dirname(f.path)),
+        ...(fileIdentity ? { fileIdentity } : {}),
         filename: f.filename,
         title: `《${s.series_title}》第${String(f.vid_index).padStart(3, '0')}集`,
         platform: 'hongguo',
@@ -2671,7 +2713,8 @@ function rescanDownloadsFromDisk() {
         progress: 100,
         receivedBytes: size,
         totalBytes: size,
-        startTime: Date.now(),
+        startTime: endTime,
+        endTime,
         videoInfo: {
           author: s.series_title,
           title: `《${s.series_title}》第${String(f.vid_index).padStart(3, '0')}集`,
@@ -2698,7 +2741,7 @@ function rescanDownloadsFromDisk() {
 ipcMain.handle('rescan-downloads', async () => {
   try {
     const scanDirs = [getCurrentSettings().download_dir, ...downloadTasks.map(t => t.customDir).filter(Boolean)];
-    const relink = relinkDownloadTasks(downloadTasks, scanDirs, { readDirectoryIdentity });
+    const relink = relinkDownloadTasks(downloadTasks, scanDirs, { readDirectoryIdentity, readFileIdentity });
     const rescan = rescanDownloadsFromDisk();
     if (relink.relinked > 0 || relink.extrasUpdated > 0) saveDownloadTasks();
     return { ...rescan, ...relink };
@@ -2713,7 +2756,7 @@ ipcMain.handle('relink-downloads', async (event, customDir) => {
   try {
     const dirArg = typeof customDir === 'string' && customDir.trim() ? customDir.trim() : '';
     const dirs = dirArg ? [dirArg] : [getCurrentSettings().download_dir, ...downloadTasks.map(t => t.customDir).filter(Boolean)];
-    const summary = relinkDownloadTasks(downloadTasks, dirs, { readDirectoryIdentity });
+    const summary = relinkDownloadTasks(downloadTasks, dirs, { readDirectoryIdentity, readFileIdentity });
     if (summary.relinked > 0 || summary.extrasUpdated > 0) saveDownloadTasks();
     return { success: true, ...summary };
   } catch (error) {
@@ -4140,7 +4183,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
     : error?.mediaRetryable || error?.code === 'MEDIA_DECODE_ERROR'
       || ['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ERR_BAD_RESPONSE', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN'].includes(error?.code);
   const rounds = options.recover !== false && /^\d{1,30}$/.test(String(vid)) ? 3 : 1;
-  let lastError, decodeFailure, transfers = 0;
+  let lastError, decodeFailure, bytevc2Failed = false, transfers = 0;
   try {
     for (let round = 0; round < rounds; round++) {
       cancelled();
@@ -4159,6 +4202,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
             { quality: options.quality, allowLowerQuality: options.allowLowerQuality,
               preferH264: options.preferH264 === true,
               preferCodec: options.preferCodec || '',
+              avoidBytevc2: options.avoidBytevc2 === true,
               sdkPriority: options.sdkPriority === true,
               content_type: options.content_type,
               sdkBatchVids: !round ? options.sdkBatchVids : undefined, sdkFresh: round > 0,
@@ -4183,6 +4227,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       options.onSourceReady?.();
       const seen = new Set();
       for (const candidate of [info, ...(options.recover === false ? [] : info.variants || info.candidates || [])]) {
+        if (bytevc2Failed && candidate.codec === 'bytevc2') continue;
         const identity = JSON.stringify([candidate.url, candidate.contentKey, candidate.spadeA, candidate.userAgent, candidate.referer]);
         if (!candidate.url || seen.has(identity)) continue;
         seen.add(identity);
@@ -4195,6 +4240,12 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
         } catch (error) {
           cancelled();
           if (isDownloadSourceRejection(error)) throw error;
+          // Retrying identical ByteVC2 mirrors stalls at the same frame; only try remaining non-ByteVC2 variants.
+          if (error?.code === 'BYTEVC2_CONVERSION_STALLED' || error?.code === 'BYTEVC2_CONVERSION_FAILED') {
+            bytevc2Failed = true;
+            lastError = error;
+            continue;
+          }
           // Local storage/security failures cannot be repaired by trying a lower-quality video.
           const terminal = error?.path || error?.dest
             || /^(?:EACCES|EPERM|ENOSPC|EDQUOT|EROFS|EIO|ENOENT|EEXIST|ENOTDIR|EISDIR|EMFILE|ENFILE|EBUSY|ENAMETOOLONG|EMLINK|EFBIG|LOCAL_MEDIA_TOOL_ERROR|SECURITY_BLOCKED|ERR_WEB_MEDIA_ADDRESS)$/.test(error?.code);
@@ -4206,6 +4257,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
           if (transfers >= 4 && !options.allowLowerQuality) throw lastError;
         }
       }
+      if (bytevc2Failed) throw lastError;
       if (decodeFailure) throw decodeFailure;
     }
     throw lastError;
@@ -4687,6 +4739,7 @@ async function fetchDecryptedEpisodeOnce(vid, onProgress, seriesId, playInfo, si
         await convertBytevc2({ executable: bytevc2Executable, input, output,
           fastConversion: currentSettings.fast_conversion,
           downloadEncoder: currentSettings.download_encoder,
+          stallTimeoutMs: 20000,
           contentKey: playInfo.contentKey, duration: playInfo.duration, signal, maxBytes,
           onPhase: (phase, meta) => { conversionMeta = meta; onProgress?.(0, received, phase, conversionNotice(meta)); },
           getPriority: () => [...onlineSessions.values()].some(session => session.vid === String(vid) && !session.prefetch) ? 2 : 1,
@@ -4781,9 +4834,12 @@ ipcMain.handle('prepare-online-play', async (event, payload) => {
               sendToRenderer('online-play-progress',{vid:sourceVid,seriesId,vidIndex,requestId:active.requestId, ...job.progress});
             }
           };
-          const prepared = await withMediaRecovery(sourceVid,seriesId,{playInfo:checkedPlayInfo,quality,allowLowerQuality,
-            preferH264:preferH264 === true,
-            content_type:contentType,sdkPriority:true,force,signal:controller.signal},async playInfo => {
+          const prepareCandidate = async (recoveryOverrides = {}) => withMediaRecovery(sourceVid, seriesId, {
+            playInfo: checkedPlayInfo, quality, allowLowerQuality,
+            preferH264: preferH264 === true,
+            content_type: contentType, sdkPriority: true, force, signal: controller.signal,
+            ...recoveryOverrides,
+          }, async playInfo => {
             const entry = {quality,codec:playInfo.codec === 'bytevc2' ? 'h264' : playInfo.codec || '',playSource:playInfo.source || '',size:0,lastUsed:Date.now(),seriesId:String(seriesId||''),vidIndex:Number(vidIndex)||0};
             if (needsMp4Remux(playInfo)) await prepareHlsEntry(playInfo,entry,controller.signal,received => progress(received,0));
             else if (!prefetch && !playInfo.spadeA && !playInfo.contentKey && playInfo.codec !== 'bytevc2') return {...entry,playInfo};
@@ -4808,6 +4864,16 @@ ipcMain.handle('prepare-online-play', async (event, payload) => {
             Object.assign(entry,{vid:sourceVid,source:/^custom:[^:]+/.exec(sourceVid)?.[0] || /^(xifan|hema|reelshort|dramabox):/.exec(sourceVid)?.[1] || 'hongguo',complete:true});
             return entry;
           });
+          let prepared;
+          try {
+            prepared = await prepareCandidate();
+          } catch (error) {
+            const canAvoidBytevc2 = allowLowerQuality && !preferH264 && /^\d{1,30}$/.test(sourceVid)
+              && !controller.signal.aborted
+              && (error?.code === 'BYTEVC2_CONVERSION_STALLED' || error?.code === 'BYTEVC2_CONVERSION_FAILED');
+            if (!canAvoidBytevc2) throw error;
+            prepared = await prepareCandidate({ playInfo: null, avoidBytevc2: true, force: true });
+          }
           prepared.lastUsed = Date.now();
           // Every waiter owns the finished file before eviction can remove its cache entry.
           for (const active of onlineSessions.values()) if (active.job === job) active.entry = {...prepared};
@@ -6679,6 +6745,23 @@ async function saveSettings(settings) {
       sendToRenderer('app-update-preference', merged.app_updates_enabled !== false);
     }
     getCurrentSettings(); // 刷新并发数
+    if (Object.prototype.hasOwnProperty.call(settings || {}, 'download_codec')
+      && typeof downloadTasks !== 'undefined' && Array.isArray(downloadTasks)) {
+      let pendingCodecChanged = false;
+      for (const task of downloadTasks) {
+        if (task?.status === 'pending'
+          && !(typeof runningDownloads !== 'undefined' && runningDownloads.has(task.id))
+          && task.downloadCodec !== latest.download_codec) {
+          task.downloadCodec = latest.download_codec;
+          pendingCodecChanged = true;
+        }
+      }
+      if (pendingCodecChanged && typeof saveDownloadTasks === 'function') {
+        try { saveDownloadTasks(); } catch (_) {}
+      }
+    }
+    if (typeof pumpQueue === 'function') pumpQueue();
+    if (typeof sendToRenderer === 'function') sendToRenderer('download-queue-changed', {});
     const wasFallback = proxyStartupFallback;
     proxyStartupFallback = false;
     if (wasFallback) ensureBackgroundSchedules();
@@ -6693,6 +6776,21 @@ ipcMain.handle('save-settings', (_event, settings) => {
   const result = settingsSaveQueue.then(() => saveSettings(settings));
   settingsSaveQueue = result.catch(() => {});
   return result;
+});
+
+ipcMain.handle('retry-save-store', async () => {
+  try {
+    if (typeof store.retryPendingSaves === 'function') {
+      const result = await store.retryPendingSaves();
+      if (result && result.success === false) {
+        return { success: false, error: result.error || storageError?.error || '保存失败，请检查文件占用后重试。' };
+      }
+      return { success: true };
+    }
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: safeErrorText(error?.message || error, '保存失败，请检查文件占用后重试。') };
+  }
 });
 
 // ===== IPC：网络代理 =====
@@ -6729,6 +6827,30 @@ ipcMain.handle('get-download-tasks', (_event, options = {}) => currentDownloadTa
 
 // ===== 文件清理（删除已下载的本地文件）=====
 
+/** 仅当原挂载卷仍在且子目录与目标文件均已不存在时，允许继续清理已失效的任务记录。 */
+function isDeletedLocalSubdirectory(identity, savePath) {
+  if (!identity?.directory || !savePath) return false;
+  const saveDir = path.dirname(savePath);
+  const saveParent = path.dirname(saveDir);
+  const parent = path.dirname(identity.directory);
+  if (!parent || parent === identity.directory || !saveParent || saveParent === saveDir) return false;
+  try {
+    fs.lstatSync(identity.directory);
+    return false;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return false;
+  }
+  try {
+    const parentStat = fs.lstatSync(parent);
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.dev !== identity.device) return false;
+    if (fs.realpathSync(saveParent) !== fs.realpathSync(parent)) return false;
+    if (path.basename(saveDir) !== path.basename(identity.directory)) return false;
+  } catch (_) {
+    return false;
+  }
+  return !episodeFileFamilyExists(savePath);
+}
+
 /** 单任务与单集共用：文件及其临时产物必须归目标记录独占。 */
 async function validateNasDeletion(tasks, paths = []) {
   const expected = tasks.map(task => ({ task, savePath: task.savePath, destination: task.nasDestination, directoryIdentity: task.directoryIdentity }));
@@ -6744,8 +6866,19 @@ async function validateNasDeletion(tasks, paths = []) {
   });
   const roots = [...new Map(expected.filter(item => item.destination).map(({ destination }) =>
     [destination.root, { directory:destination.root, device:destination.device }])).values()];
+  const deletedSubdirectories = [];
   for (const { savePath, destination, directoryIdentity } of expected) {
-    if (!destination && directoryIdentity) validateDirectoryIdentity(directoryIdentity, savePath);
+    if (!destination && directoryIdentity) {
+      try {
+        validateDirectoryIdentity(directoryIdentity, savePath);
+      } catch (error) {
+        if (isDeletedLocalSubdirectory(directoryIdentity, savePath)) {
+          deletedSubdirectories.push({ identity: directoryIdentity, savePath });
+        } else {
+          throw error;
+        }
+      }
+    }
     if (!destination) continue;
     const stat = await fsp.lstat(destination.directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== destination.device) throw new Error('NAS 目录不可用或挂载已变化，已保留文件和任务记录');
@@ -6756,6 +6889,11 @@ async function validateNasDeletion(tasks, paths = []) {
     if (expected.some(({ task, savePath, destination, directoryIdentity }) => !downloadTasks.includes(task)
       || task.savePath !== savePath || task.nasDestination !== destination || task.directoryIdentity !== directoryIdentity)) {
       throw new Error('任务保存位置已变化，已保留文件和记录，请重试');
+    }
+    for (const { identity, savePath } of deletedSubdirectories) {
+      if (!isDeletedLocalSubdirectory(identity, savePath)) {
+        throw new Error('下载目录不可用或挂载已变化，已保留文件和任务记录；请确认原目录后重试');
+      }
     }
     for (const { file, identity } of directories) {
       if (identity) validateDirectoryIdentity(identity, file);
@@ -6769,7 +6907,7 @@ async function validateNasDeletion(tasks, paths = []) {
   };
 }
 
-async function removeEpisodeFiles(paths, owners, validateBeforeDelete) {
+async function removeEpisodeFiles(paths, owners, validateBeforeDelete, ownershipGroup = owners) {
   let freed = 0, failed = 0, count = 0, warning, checkCurrent;
   try { checkCurrent = await validateNasDeletion(owners, paths); checkCurrent(); }
   catch (error) { return { count, freed, failed, warning: error.message }; }
@@ -6780,7 +6918,7 @@ async function removeEpisodeFiles(paths, owners, validateBeforeDelete) {
   for (const file of new Set(paths.filter(Boolean))) {
     const baseFile = file.replace(/\.enc\.tmp(?:\.decoded)?$/, '');
     const family = episodeFilePaths(baseFile);
-    if (!ownsEpisodeFiles(file, owners) || family.some(isFileInUse)
+    if (!ownsEpisodeFiles(file, ownershipGroup) || family.some(isFileInUse)
       || owners.some(task => mergeTasks.some(merge => String(merge.seriesId) === String(task.hongguoInfo?.series_id) && merge.status === 'running'))) {
       warning = '文件正在使用或登记给其他任务／合并产物，已保留文件和任务记录';
       continue;
@@ -6847,6 +6985,7 @@ async function deleteTaskRecords(taskIds, options) {
   let freed = 0, failed = 0, fileCount = 0, count = 0;
   let cancelledRetries = false;
   const removed = [], errors = [], warnings = [];
+  const prepared = [];
   for (const id of new Set(taskIds)) {
     const task = downloadTasks.find(item => item.id === id);
     if (!task) continue;
@@ -6862,8 +7001,19 @@ async function deleteTaskRecords(taskIds, options) {
           errors.push('任务状态已变化，已保留文件和记录，请重试'); continue;
         }
       }
+      prepared.push({ id, task });
+    } catch (error) { errors.push(error.message); }
+  }
+  const eligibleTasks = prepared.map(entry => entry.task);
+  for (const { id, task } of prepared) {
+    try {
       if (deleteFiles) {
-        const result = await removeEpisodeFiles([task.savePath], [task]);
+        const baseFile = task.savePath ? task.savePath.replace(/\.enc\.tmp(?:\.decoded)?$/, '') : '';
+        const familySet = baseFile ? new Set(episodeFilePaths(baseFile)) : null;
+        const coOwners = familySet
+          ? eligibleTasks.filter(item => item === task || (item.savePath && familySet.has(item.savePath)))
+          : [task];
+        const result = await removeEpisodeFiles([task.savePath], [task], undefined, coOwners);
         freed += result.freed; fileCount += result.count; failed += result.failed;
         if (result.warning) { warnings.push(result.warning); errors.push(result.warning); }
         if (result.failed) { errors.push('部分文件删除失败，对应任务记录已保留'); continue; }
@@ -7157,6 +7307,9 @@ ipcMain.handle('retry-task', async (event, taskId) => {
   repairTaskDestination(task);
 
   task.status = 'pending';
+  task.downloadCodec = typeof normalizeDownloadCodec === 'function'
+    ? normalizeDownloadCodec(getCurrentSettings().download_codec)
+    : 'h264';
   task.progress = 0;
   task.receivedBytes = 0;
   task.totalBytes = 0;
@@ -7176,6 +7329,9 @@ ipcMain.handle('retry-task', async (event, taskId) => {
 ipcMain.handle('retry-tasks', async (event, taskIds) => {
   if (!Array.isArray(taskIds) || taskIds.length === 0) return { success: false, error: '没有要重试的任务' };
   let count = 0;
+  const currentDownloadCodec = typeof normalizeDownloadCodec === 'function'
+    ? normalizeDownloadCodec(getCurrentSettings().download_codec)
+    : 'h264';
   const changed = [];
   for (const taskId of taskIds) {
     const task = downloadTasks.find((t) => t.id === taskId);
@@ -7187,6 +7343,7 @@ ipcMain.handle('retry-tasks', async (event, taskIds) => {
     clearSourceRetry(task);
     repairTaskDestination(task);
     task.status = 'pending';
+    task.downloadCodec = currentDownloadCodec;
     task.progress = 0;
     task.receivedBytes = 0;
     task.totalBytes = 0;
@@ -8167,7 +8324,8 @@ app.on('before-quit', event => {
   if (compatClearing) pending.push(compatClearing);
   if (mergeTempCleanup) pending.push(mergeTempCleanup);
   const downloading = downloadRuns.size || downloadQueue.length || sourceRetryTimers.size;
-  if (!pending.length && !downloading) { bossKey.dispose(); desktopUx.dispose(); try { sqliteStore?.close(); } catch (_) {} quitReady = true; return; }
+  const storePending = Boolean(store.hasPendingSaves?.());
+  if (!pending.length && !downloading && !storePending) { bossKey.dispose(); desktopUx.dispose(); try { sqliteStore?.close(); } catch (_) {} quitReady = true; return; }
   event.preventDefault();
   if (downloading) {
     try { pauseAllTasks(); }
@@ -8184,14 +8342,23 @@ app.on('before-quit', event => {
     require('./src/native/merge-runner').stopMergeChildren(task);
   }
   let timer;
+  const finishCleanup = async () => {
+    await Promise.allSettled(pending);
+    if (store.hasPendingSaves?.()) {
+      const flushed = await store.flushPendingSaves?.();
+      if (flushed && flushed.success === false) return 'store_failed';
+    }
+    return 'completed';
+  };
   // A stalled child or predecessor must cancel this quit, never skip cleanup or quit later.
   quitCleanup = Promise.race([
-    Promise.allSettled(pending).then(() => true),
-    new Promise(resolve => { timer = setTimeout(() => resolve(false), 10000); }),
-  ]).then(completed => {
+    finishCleanup(),
+    new Promise(resolve => { timer = setTimeout(() => resolve('timeout'), 10000); }),
+  ]).then(outcome => {
     clearTimeout(timer);
     quitCleanup = null;
-    if (completed) { try { sqliteStore?.close(); } catch (_) {} app.quit(); }
+    if (outcome === 'completed') { try { sqliteStore?.close(); } catch (_) {} app.quit(); }
+    else if (outcome === 'store_failed') dialog.showErrorBox(nativeText('退出未完成', 'Chưa thoát được'), nativeText('本地数据暂未保存成功，目标文件可能正被其他程序占用，已取消本次退出。请关闭占用程序后点击“重试保存”，再退出应用。', 'Dữ liệu trên máy chưa lưu được, tệp đích có thể đang bị chương trình khác sử dụng nên đã hủy lần thoát này. Hãy đóng chương trình đang chiếm tệp rồi bấm "Thử lưu lại" trước khi thoát.'));
     else dialog.showErrorBox(nativeText('退出未完成', 'Chưa thoát được'), nativeText('任务清理超过 10 秒，已取消本次退出。应用未强制关闭，原始分集保留；任务仍在收尾，请稍后再次退出。', 'Dọn dẹp tác vụ quá 10 giây, đã hủy lần thoát này. Ứng dụng không bị buộc đóng, các tập gốc được giữ lại; tác vụ vẫn đang kết thúc, hãy thoát lại sau.'));
   });
 });
