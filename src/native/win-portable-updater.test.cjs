@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,6 +16,7 @@ const {
   selectPortableAsset,
   parseSha256ForAsset,
   canonicalStagedFilename,
+  readZipEntryNames,
   validatePortableDirZip,
   extractPortableDirZip,
   assertAllowedRedirect,
@@ -570,7 +572,7 @@ test('makePortableZip produces an unpacked directory portable ZIP that passes va
       sevenZip: null,
     });
     assert.equal(res.zipPath, outZip);
-    assert.equal(res.folderName, '红果短剧-10.2.6');
+    assert.equal(res.folderName, '');
     assert.ok(fs.existsSync(outZip));
     assert.ok(fs.existsSync(unpacked));
     assert.equal(fs.existsSync(path.join(unpacked, PORTABLE_MARKER)), false);
@@ -578,6 +580,10 @@ test('makePortableZip produces an unpacked directory portable ZIP that passes va
     const validated = validatePortableDirZip(outZip);
     assert.equal(validated.ok, true);
     assert.equal(validated.exeName, '红果短剧.exe');
+    const names = readZipEntryNames(outZip);
+    assert.ok(names.entries.includes(PORTABLE_MARKER));
+    assert.ok(names.entries.includes('红果短剧.exe'));
+    assert.ok(names.entries.every((name) => !name.startsWith('红果短剧-10.2.6/')));
 
     assert.throws(() => makePortableZip({ root: fakeRoot, srcDir: unpacked, outPath: outZip, folderName: '../escape', sevenZip: null }), /无效的压缩顶层目录名/);
     assert.throws(() => makePortableZip({ root: fakeRoot, srcDir: unpacked, outPath: outZip, folderName: 'win-unpacked', sevenZip: null }), /重名/);
@@ -942,6 +948,344 @@ test('registerAppUpdateIpc enables in-app updates for directory portable builds 
     const unsupported = api.appUpdateSupport();
     assert.equal(unsupported.supported, false);
     assert.match(unsupported.reason, /便携版需手动更新/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PowerShell 5.1 & CMD scripts avoid unsupported -LiteralPath on New-Item and quote special-character paths', () => {
+  const exePs = buildWindowsReplaceScript();
+  const dirPs = buildWindowsDirReplaceScript();
+  const exeCmd = buildWindowsReplaceCmdScript();
+  const dirCmd = buildWindowsDirReplaceCmdScript();
+
+  assert.doesNotMatch(dirPs, /New-Item[^\r\n]*-LiteralPath/i);
+  assert.match(dirPs, /New-Item -ItemType Directory -Path \$backupDir -Force \| Out-Null/);
+  assert.match(dirPs, /throw "Failed to create backup directory"/);
+
+  for (const [label, script] of [['exePs', exePs], ['dirPs', dirPs]]) {
+    for (const line of script.split(/\r?\n/)) {
+      if (/\bNew-Item\b/i.test(line)) {
+        assert.doesNotMatch(line, /-LiteralPath/i, `${label} New-Item must not use -LiteralPath: ${line}`);
+      }
+      if (/Start-Process\s+-FilePath\s+"cmd\.exe"/i.test(line)) {
+        assert.doesNotMatch(line, /-ArgumentList\s+@\(/, `${label} cmd.exe relaunch must pass a quoted string, not an array`);
+        assert.match(line, /-ArgumentList\s+\('\/d \/c start "" \/D "' \+ \$workDir \+ '" "' \+ \$exePath \+ '"'\)/, `${label} cmd.exe relaunch must quote $workDir and $exePath`);
+      }
+    }
+  }
+
+  assert.match(exeCmd, /setlocal EnableExtensions DisableDelayedExpansion/);
+  assert.doesNotMatch(exeCmd, /PLACED_LIST/);
+  assert.match(dirCmd, /mkdir "%HG_BACKUP_DIR%" >nul 2>nul\r\nif not exist "%HG_BACKUP_DIR%" goto fail_clean/);
+  assert.match(dirCmd, /dir \/a \/b "%HG_PAYLOAD_DIR%"/);
+  assert.match(dirCmd, /dir \/a \/b "%HG_BACKUP_DIR%"/);
+  assert.match(dirCmd, /del \/a \/f \/q "%HG_TARGET_DIR%\\%~1"/);
+});
+
+test('directory mode pre-creates backupDir in special-char path, cleans both temp dirs on launch failure, and resets state when staged zip disappears', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-win-special-'));
+  try {
+    const appDir = path.join(tmpDir, '红果短剧 [1] & (测试) !v10');
+    fs.mkdirSync(path.join(appDir, 'data'), { recursive: true });
+    const exePath = path.join(appDir, '红果短剧.exe');
+    fs.writeFileSync(exePath, Buffer.from('MZold'));
+    fs.writeFileSync(path.join(appDir, PORTABLE_MARKER), 'portable');
+
+    const validZipBuf = buildTestZip([
+      { name: '红果短剧-10.5.3/portable.marker', data: 'portable\n' },
+      { name: '红果短剧-10.5.3/红果短剧.exe', data: 'MZnew' },
+      { name: '红果短剧-10.5.3/resources/app.asar', data: 'new-asar' },
+    ], { method: 8, withCrc: true });
+    const validSha = crypto.createHash('sha256').update(validZipBuf).digest('hex');
+
+    const axios = {
+      async get(url, opts = {}) {
+        if (url === 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.5.3/SHA256SUMS.txt') {
+          return { data: `${validSha}  hongguo-downloader-10.5.3-win-x64.zip\n` };
+        }
+        if (url === 'https://pub-92abf9eeec714f3ba82e72b12f1d1bad.r2.dev/v10.5.3/hongguo-downloader-10.5.3-win-x64.zip'
+          && opts.responseType === 'stream') {
+          return { headers: { 'content-length': String(validZipBuf.length) }, data: Readable.from([validZipBuf]) };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    };
+
+    // 1) Pre-created backupDir exists before PowerShell handshake completes
+    let capturedBackupDir = '';
+    let capturedExtractDir = '';
+    let backupExistedAtSpawn = false;
+    let quitCalled = false;
+    const okUpdater = createWinPortableUpdater({
+      axios,
+      currentVersion: '10.5.2',
+      isEnabled: () => true,
+      installBlocker: () => '',
+      emit: () => {},
+      env: {},
+      execPath: exePath,
+      pid: 66101,
+      platform: 'win32',
+      tempDir: tmpDir,
+      readyTimeoutMs: 300,
+      readyPollMs: 10,
+      quitApp: () => { quitCalled = true; },
+      spawnProcess: (_cmd, _args, opts) => {
+        const ee = new EventEmitter();
+        ee.unref = () => {};
+        ee.kill = () => {};
+        capturedBackupDir = path.join(appDir, path.win32.basename(opts.env.HG_BACKUP_DIR));
+        capturedExtractDir = path.join(appDir, path.win32.basename(opts.env.HG_EXTRACT_DIR));
+        backupExistedAtSpawn = fs.existsSync(capturedBackupDir) && fs.statSync(capturedBackupDir).isDirectory();
+        queueMicrotask(() => {
+          ee.emit('spawn');
+          fs.writeFileSync(opts.env.HG_READY_FILE, 'ready');
+        });
+        return ee;
+      },
+    });
+    assert.equal((await okUpdater.download('10.5.3')).success, true);
+    assert.equal(okUpdater.install().success, true);
+    await waitFor(() => quitCalled);
+    assert.equal(backupExistedAtSpawn, true, 'Node must pre-create backupDir before spawning helper');
+    assert.equal(fs.existsSync(capturedExtractDir), true);
+    assert.equal(fs.existsSync(capturedBackupDir), true);
+
+    // 2) Both helpers fail handshake -> extractDir and backupDir must both be cleaned
+    let failBackupDir = '';
+    let failExtractDir = '';
+    const failUpdater = createWinPortableUpdater({
+      axios,
+      currentVersion: '10.5.2',
+      isEnabled: () => true,
+      installBlocker: () => '',
+      emit: () => {},
+      env: {},
+      execPath: exePath,
+      pid: 66102,
+      platform: 'win32',
+      tempDir: tmpDir,
+      readyTimeoutMs: 120,
+      readyPollMs: 10,
+      quitApp: () => { throw new Error('must not quit on double failure'); },
+      spawnProcess: (_cmd, _args, opts) => {
+        const ee = new EventEmitter();
+        ee.unref = () => {};
+        ee.kill = () => {};
+        failBackupDir = path.join(appDir, path.win32.basename(opts.env.HG_BACKUP_DIR));
+        failExtractDir = path.join(appDir, path.win32.basename(opts.env.HG_EXTRACT_DIR));
+        queueMicrotask(() => {
+          ee.emit('spawn');
+          setTimeout(() => ee.emit('exit', 1, null), 10);
+        });
+        return ee;
+      },
+    });
+    assert.equal((await failUpdater.download('10.5.3')).success, true);
+    assert.equal(failUpdater.install().success, true);
+    await waitFor(() => failUpdater.getState().status === 'error');
+    assert.equal(fs.existsSync(failExtractDir), false, 'extractDir must be cleaned after double failure');
+    assert.equal(fs.existsSync(failBackupDir), false, 'backupDir must be cleaned after double failure');
+
+    // 3) Staged zip removed before install -> state resets so UI can re-download
+    const stagedZip = failUpdater._getStagedInfo().stagedFile;
+    fs.unlinkSync(stagedZip);
+    const missingRes = failUpdater.install();
+    assert.equal(missingRes.success, false);
+    assert.match(missingRes.error, /更新文件已失效/);
+    assert.equal(failUpdater.getState().status, 'error');
+    assert.equal(failUpdater.getState().downloaded, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Windows PowerShell 5.1 & CMD dir replace scripts run end-to-end in special-char directories', {
+  skip: process.platform !== 'win32',
+}, () => {
+  const runScenario = (mode, precreateBackup) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `hg-win-e2e-${mode}-`));
+    try {
+      const targetDir = path.join(tmpDir, '红果短剧 [1] & (测试) !v10');
+      const targetExe = path.join(targetDir, '红果短剧.exe');
+      const extractDir = path.join(targetDir, '.hongguo-update-stage-999-1');
+      const backupDir = path.join(targetDir, '.hongguo-update-backup-999-1');
+      const stagedZip = path.join(targetDir, '.hongguo-update-v10.5.3.new.zip');
+      const readyFile = path.join(tmpDir, 'ready.ok');
+      const logFile = path.join(targetDir, UPDATE_LOG_FILENAME);
+
+      fs.mkdirSync(path.join(targetDir, 'resources'), { recursive: true });
+      fs.mkdirSync(path.join(targetDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(targetDir, PORTABLE_MARKER), 'old-marker');
+      fs.writeFileSync(targetExe, 'MZold');
+      fs.writeFileSync(path.join(targetDir, 'resources', 'app.asar'), 'old-asar');
+      fs.writeFileSync(path.join(targetDir, 'data', 'keep.json'), '{"ok":true}');
+
+      fs.mkdirSync(path.join(extractDir, 'resources'), { recursive: true });
+      fs.writeFileSync(path.join(extractDir, PORTABLE_MARKER), 'new-marker');
+      fs.writeFileSync(path.join(extractDir, '红果短剧.exe'), 'MZnew');
+      fs.writeFileSync(path.join(extractDir, 'resources', 'app.asar'), 'new-asar');
+      fs.writeFileSync(stagedZip, 'dummy-zip');
+      if (precreateBackup) fs.mkdirSync(backupDir, { recursive: true });
+
+      const env = {
+        ...process.env,
+        HG_OLD_PID: '999999',
+        HG_TARGET_DIR: targetDir,
+        HG_TARGET_EXE: targetExe,
+        HG_STAGED_ZIP: stagedZip,
+        HG_PAYLOAD_DIR: extractDir,
+        HG_EXTRACT_DIR: extractDir,
+        HG_BACKUP_DIR: backupDir,
+        HG_RELAUNCH: '0',
+        HG_READY_FILE: readyFile,
+        HG_LOG_FILE: logFile,
+      };
+
+      if (mode === 'ps') {
+        const scriptPath = path.join(tmpDir, 'dir-replace.ps1');
+        fs.writeFileSync(scriptPath, `\uFEFF${buildWindowsDirReplaceScript()}`, 'utf8');
+        const psBin = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+        const res = spawnSync(psBin, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+          env,
+          encoding: 'utf8',
+          timeout: 30000,
+        });
+        assert.equal(res.status, 0, `PS 5.1 failed (precreate=${precreateBackup}): ${res.stderr || res.stdout}`);
+        assert.equal(fs.existsSync(scriptPath), false, 'PS script must self-delete');
+      } else {
+        const scriptPath = path.join(tmpDir, 'dir-replace.cmd');
+        fs.writeFileSync(scriptPath, buildWindowsDirReplaceCmdScript(), 'ascii');
+        const cmdBin = process.env.ComSpec || path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+        const res = spawnSync(cmdBin, ['/d', '/c', scriptPath], {
+          env,
+          encoding: 'utf8',
+          timeout: 30000,
+        });
+        assert.equal(res.status, 0, `CMD failed: ${res.stderr || res.stdout}`);
+        assert.equal(fs.existsSync(scriptPath), false, 'CMD script must self-delete');
+      }
+
+      assert.equal(fs.readFileSync(path.join(targetDir, PORTABLE_MARKER), 'utf8'), 'new-marker');
+      assert.equal(fs.readFileSync(targetExe, 'utf8'), 'MZnew');
+      assert.equal(fs.readFileSync(path.join(targetDir, 'resources', 'app.asar'), 'utf8'), 'new-asar');
+      assert.equal(fs.readFileSync(path.join(targetDir, 'data', 'keep.json'), 'utf8'), '{"ok":true}');
+      assert.equal(fs.existsSync(extractDir), false);
+      assert.equal(fs.existsSync(backupDir), false);
+      assert.equal(fs.existsSync(`${backupDir}.ok`), false);
+      assert.equal(fs.existsSync(stagedZip), false);
+      assert.equal(fs.existsSync(readyFile), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+
+  runScenario('ps', true);
+  runScenario('ps', false);
+  runScenario('cmd', false);
+});
+
+test('install reports specific prep phase/code error and falls back to target dir when tempDir rejects script write', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-portable-prep-'));
+  try {
+    const appDir = path.join(tmpDir, 'app');
+    const blockedTemp = path.join(tmpDir, 'blocked-temp');
+    fs.mkdirSync(appDir, { recursive: true });
+    fs.mkdirSync(blockedTemp, { recursive: true });
+    const exePath = path.join(appDir, '红果短剧.exe');
+    fs.writeFileSync(exePath, Buffer.from('MZold'));
+    fs.writeFileSync(path.join(appDir, PORTABLE_MARKER), 'portable');
+
+    const zipBytes = buildTestZip([
+      { name: 'portable.marker', data: 'portable\n' },
+      { name: 'resources/app.asar', data: 'new-asar' },
+      { name: '红果短剧.exe', data: 'MZnew' },
+    ]);
+    const zipHash = crypto.createHash('sha256').update(zipBytes).digest('hex');
+    const checksumText = `${zipHash}  hongguo-downloader-10.5.5-win-x64.zip\n`;
+
+    const makeUpdater = (spawns, onQuit) => createWinPortableUpdater({
+      currentVersion: '10.5.4',
+      isEnabled: () => true,
+      emit: () => {},
+      execPath: exePath,
+      platform: 'win32',
+      pid: 77701,
+      tempDir: blockedTemp,
+      readyTimeoutMs: 500,
+      readyPollMs: 10,
+      quitApp: onQuit,
+      sessionFetch: async (url) => {
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return new Response(checksumText, { status: 200, headers: { 'content-type': 'text/plain' } });
+        }
+        return new Response(zipBytes, {
+          status: 200,
+          headers: { 'content-length': String(zipBytes.length), 'content-type': 'application/zip' },
+        });
+      },
+      spawnProcess: (cmd, args, opts) => {
+        spawns.push({ cmd, args, opts });
+        const emitter = new EventEmitter();
+        emitter.unref = () => {};
+        emitter.kill = () => {};
+        if (opts.env?.HG_READY_FILE) {
+          setImmediate(() => {
+            fs.writeFileSync(opts.env.HG_READY_FILE, 'ready');
+          });
+        }
+        return emitter;
+      },
+    });
+
+    // 1) Simulate backup mkdir failure (ENOSPC) -> error must describe phase & code, not generic spawn error
+    const origMkdirSync = fs.mkdirSync;
+    const origWriteFileSync = fs.writeFileSync;
+    const spawns1 = [];
+    const u1 = makeUpdater(spawns1, () => {});
+    assert.equal((await u1.download('10.5.5')).success, true);
+    fs.mkdirSync = (targetPath, opts) => {
+      if (String(targetPath).includes('.hongguo-update-backup-')) {
+        const err = new Error('No space left on device');
+        err.code = 'ENOSPC';
+        throw err;
+      }
+      return origMkdirSync(targetPath, opts);
+    };
+    try {
+      u1.install();
+      await waitFor(() => u1.getState().status === 'error');
+      assert.match(u1.getState().error, /准备备份目录/);
+      assert.match(u1.getState().error, /ENOSPC/);
+      assert.match(u1.getState().error, /\.hongguo-update-last\.log/);
+    } finally {
+      fs.mkdirSync = origMkdirSync;
+    }
+
+    // 2) Simulate tempDir script write EACCES -> falls back to appDir/.hongguo-update-helper-*.ps1 and succeeds
+    const spawns2 = [];
+    let quit2 = false;
+    const u2 = makeUpdater(spawns2, () => { quit2 = true; });
+    assert.equal((await u2.download('10.5.5')).success, true);
+    fs.writeFileSync = (filePath, data, opts) => {
+      if (String(filePath).startsWith(blockedTemp) && String(filePath).endsWith('.ps1')) {
+        const err = new Error('Permission denied');
+        err.code = 'EACCES';
+        throw err;
+      }
+      return origWriteFileSync(filePath, data, opts);
+    };
+    try {
+      u2.install();
+      await waitFor(() => quit2);
+      assert.equal(spawns2.length, 1);
+      const scriptArg = spawns2[0].args[spawns2[0].args.length - 1];
+      assert.equal(path.dirname(scriptArg), appDir);
+      assert.match(path.basename(scriptArg), /^\.hongguo-update-helper-77701-\d+\.ps1$/);
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

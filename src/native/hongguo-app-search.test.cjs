@@ -293,6 +293,15 @@ test('fetchSeriesSeasons paginates /reading/bookapi/plan/v, skips reserve cards,
             { video_data: [{ series_id: '7671966197985856536', title: '持械入宋：第一季', content_type: 1004, episode_cnt: 100, score: '8.2', rec_text: '5003万热度' }] },
             { video_data: [{ series_id: '7676706788724460568', title: '持械入宋：第二季', content_type: 1004, episode_cnt: 100 }] },
             { subscribe_items: [{ item_id: '999999999999' }] },
+            {
+              subscribe_items: [{
+                item_id_str: '7718788359488818238',
+                name: '持械入宋：第四季',
+                sub_info: '预计1月9日上线',
+                schedule_publish_time: 1799424000,
+                sub_title_list: [{ content: '580.8万人预约' }, { content: '历史' }],
+              }],
+            },
           ],
         }],
       };
@@ -315,9 +324,14 @@ test('fetchSeriesSeasons paginates /reading/bookapi/plan/v, skips reserve cards,
   assert.deepEqual(firstCall.results.map(item => item.series_title), [
     '持械入宋：第一季',
     '持械入宋：第二季',
+    '持械入宋：第四季',
     '持械入宋：第三季',
   ]);
   assert.equal(firstCall.results[0].same_series, true);
+  assert.equal(firstCall.results[2].upcoming, true);
+  assert.equal(firstCall.results[2].same_series, true);
+  assert.equal(firstCall.results[2].schedule_text, '预计1月9日上线');
+  assert.equal(firstCall.results[2].heat, '580.8万人预约');
   assert.equal(firstCall.results[0].heat, '5003万热度');
   assert.equal(requests.length, 2);
   assert.equal(requests[0].path, '/reading/bookapi/plan/v');
@@ -329,7 +343,7 @@ test('fetchSeriesSeasons paginates /reading/bookapi/plan/v, skips reserve cards,
 
   const cachedCall = await fetchSeriesSeasons('7704532495357725721', { request: mockRequest, useCache: true });
   assert.equal(cachedCall.success, true);
-  assert.equal(cachedCall.results.length, 3);
+  assert.equal(cachedCall.results.length, 4);
   assert.equal(requests.length, 2, 'cached seasons must avoid duplicate upstream requests');
 });
 
@@ -409,4 +423,35 @@ test('fetchSeriesSeasons never caches expired-budget or truncated partial pagina
   const third = await fetchSeriesSeasons('7704532495357725722', { request: partialReq, useCache: true });
   assert.equal(third.results.length, 2);
   assert.equal(calls, callsAfterComplete, 'only completed results are served from cache');
+});
+
+test('parseSearchPayload includes unreleased subscribe_items as upcoming preview entries', () => {
+  const result = parseSearchPayload({
+    code: 0,
+    search_tabs: [{
+      tab_type: 11,
+      has_more: false,
+      data: [{
+        subscribe_items: [{
+          item_id_str: '7689724560161115160',
+          name: '纸烬女王第二季',
+          cover: 'https://p3-reading-sign.fqnovelpic.com/novel-pic/test.jpg',
+          sub_info: '预计1月1日上线',
+          schedule_publish_time: 1798732800,
+          title_left_icon: { text: '预告' },
+          sub_title_list: [{ content: '1.8万人预约' }, { content: '都市' }],
+          item_desc: '未上线预告剧情简介',
+        }],
+      }],
+    }],
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.results.length, 1);
+  assert.equal(result.results[0].series_id, '7689724560161115160');
+  assert.equal(result.results[0].series_title, '纸烬女王第二季');
+  assert.equal(result.results[0].upcoming, true);
+  assert.equal(result.results[0].preview_badge, '预告');
+  assert.equal(result.results[0].schedule_text, '预计1月1日上线');
+  assert.equal(result.results[0].episode_count, 0);
+  assert.equal(result.results[0].heat, '1.8万人预约');
 });
