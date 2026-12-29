@@ -8,7 +8,17 @@ import { Film, RefreshCw, ExternalLink, Download, Play, Check, X, Search } from 
 import { isSubmitKey, parseEpisodeRange } from './episodeRange';
 import { rememberCatalogTitles } from '../searchHistory';
 import { applyTasteFilter } from './tasteFilter.mjs';
+import { chooseBalancedBrowseColumns, computeNaturalBrowseColumns, posterScaleForSize } from './browseGridColumns.mjs';
 import SeriesQuickActions from './SeriesQuickActions';
+import {
+  formatRatingText,
+  formatRatingCountText,
+  formatHeatText,
+  formatFavoriteText,
+  formatPlayCountText,
+  formatEpisodeText,
+  mergeSeriesMetrics,
+} from './seriesMetrics.mjs';
 
 const PAGE_CACHE_TTL_MS = 60_000;
 const LIST_TIMEOUT_MS = 25_000;
@@ -98,6 +108,8 @@ function Browse({ onNavigate, active = true }) {
   const viewRef = useRef({ source: '', category: '', channel: '', genre: '', page: 0 });
   const resultsRef = useRef(results);
   const listTimer = useRef(null);
+  const gridRef = useRef(null);
+  const [naturalCols, setNaturalCols] = useState(0);
   const toastTimer = useRef(null);
   resultsRef.current = results;
 
@@ -486,9 +498,20 @@ function Browse({ onNavigate, active = true }) {
         progress: statusMap[ep.vid_index] ? statusMap[ep.vid_index].progress : 0,
         fileUrl: statusMap[ep.vid_index] ? statusMap[ep.vid_index].fileUrl : null,
       }));
-      setDetail({ ...data, episodes, completedCount: episodes.filter((e) => e.status === 'completed').length });
+      const initialDetail = mergeSeriesMetrics(item, {
+        ...data,
+        episodes,
+        completedCount: episodes.filter((e) => e.status === 'completed').length,
+      });
+      setDetail(initialDetail);
       // 默认全选未下载的免费公开集（跳过海外会员付费集 account_locked，防手滑批量抓取封号）
       setSelectedIdx(new Set(episodes.filter((e) => !e.locked && !e.account_locked && e.status !== 'completed').map((e) => e.vid_index)));
+      if (/^\d{6,30}$/.test(String(item.series_id)) && typeof window.electronAPI?.getPublicDetails === 'function') {
+        window.electronAPI.getPublicDetails(item.series_id).then((pub) => {
+          if (request !== detailRequest.current || !pub?.success) return;
+          setDetail(prev => (prev && String(prev.series_id) === String(item.series_id) ? mergeSeriesMetrics(prev, pub) : prev));
+        }).catch(() => {});
+      }
     } catch (e) {
       if (request === detailRequest.current) showToast('打开失败: ' + e.message, 'error');
     } finally {
@@ -592,6 +615,33 @@ function Browse({ onNavigate, active = true }) {
     push(totalPages);
     return out.sort((a, b) => a - b);
   }, [totalPages, displayedPage]);
+
+  useEffect(() => {
+    if (mobile || !active || typeof window === 'undefined') return undefined;
+    const node = gridRef.current;
+    if (!node) return undefined;
+    const measure = () => {
+      const width = node.clientWidth || node.getBoundingClientRect?.().width || 0;
+      const gap = width && window.innerWidth <= 960 ? 16 : 20;
+      const scale = posterScaleForSize(document.documentElement?.getAttribute?.('data-poster-size'));
+      setNaturalCols(computeNaturalBrowseColumns(width, window.innerWidth, scale, gap));
+    };
+    measure();
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    ro?.observe(node);
+    const mo = typeof MutationObserver === 'function' && document.documentElement
+      ? new MutationObserver(measure)
+      : null;
+    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-poster-size'] });
+    window.addEventListener?.('resize', measure);
+    return () => {
+      ro?.disconnect();
+      mo?.disconnect();
+      window.removeEventListener?.('resize', measure);
+    };
+  }, [active, mobile, loading, visibleResults.length]);
+
+  const balancedCols = mobile ? null : chooseBalancedBrowseColumns(naturalCols, visibleResults.length);
 
   return (
     <div className="browse-container">
@@ -711,9 +761,19 @@ function Browse({ onNavigate, active = true }) {
       {loading && results.length === 0 ? (
         <div className="browse-loading-state" role="status"><div className="browse-loading"><RefreshCw size={18} className="spin" /><span>{t("正在加载")}{t(categories.find((item) => item.slug === category)?.label || '短剧')}…</span><button className="btn btn-outline btn-sm" onClick={cancelList}>{t("取消加载")}</button></div><div className="poster-skeletons" aria-hidden="true">{t(Array.from({ length: 5 }, (_, i) => <div className="poster-skeleton" key={i}><div /><span /><span /></div>))}</div></div>
       ) : (
-        <div className="browse-grid">
+        <div
+          className="browse-grid"
+          ref={gridRef}
+          style={balancedCols ? { gridTemplateColumns: `repeat(${balancedCols}, minmax(0, 1fr))` } : undefined}
+        >
           {visibleResults.map((item) => {
             const dl = downloadedMap[String(item.series_id)];
+            const heatText = formatHeatText(item);
+            const playText = formatPlayCountText(item.play_count);
+            const ratingText = formatRatingText(item.rating);
+            const favText = formatFavoriteText(item.favorite_count);
+            const coverMetric = heatText || playText;
+            const showPlayInMeta = Boolean(playText && heatText);
             return (
               <div className="browse-card-item" key={item.series_id}>
               <button
@@ -730,8 +790,11 @@ function Browse({ onNavigate, active = true }) {
                   ) : (
                     <div className="cover-placeholder"><Film size={22} /></div>
                   )}
+                  {coverMetric && (
+                    <span className="browse-cover-metric">{heatText ? `🔥 ${translateMetric(coverMetric)}` : translateMetric(coverMetric)}</span>
+                  )}
                   {(item.episode_label || item.episode_count > 0) && (
-                    <span className="browse-ep-badge">{t(item.episode_label || `${item.episode_count} 集`)}</span>
+                    <span className="browse-ep-badge">{t(item.episode_label || formatEpisodeText(item))}</span>
                   )}
                   {dl && dl.completed > 0 && (
                     <span className="browse-dl-badge">
@@ -747,7 +810,13 @@ function Browse({ onNavigate, active = true }) {
                 <div className="browse-card-title">{item.series_title}</div>
                 {item.completion_status === 'completed' && <div className="browse-completion-label">{t("已完结")}</div>}
                 {item.completion_status === 'ongoing' && <div className="browse-completion-label">{t("更新中")}</div>}
-                {item.heat && <div className="browse-card-heat">{translateMetric(item.heat)}</div>}
+                {(ratingText || favText || showPlayInMeta) && (
+                  <div className="browse-card-metrics">
+                    {ratingText && <span className="browse-metric-rating" title={t("评分")}>★ {translateMetric(ratingText)}</span>}
+                    {favText && <span className="browse-metric-item" title={t("收藏")}>{translateMetric(favText)}</span>}
+                    {showPlayInMeta && <span className="browse-metric-item" title={t("播放")}>{translateMetric(playText)}</span>}
+                  </div>
+                )}
                 {item.tags && item.tags.length > 0 && (
                   <div className="browse-card-tags">
                     {item.tags.slice(0, 2).map((tag) => (
@@ -836,6 +905,24 @@ function Browse({ onNavigate, active = true }) {
                     <div className="browse-drawer-meta">
                       <div className="browse-drawer-count">
                         {t(mediaSourceLabel(detail.series_id, mediaSources))}{t(" · 共 ")}{t(detail.total)}{t(" 集 · 已下载 ")}<b>{t(detail.completedCount)}</b>{t(" 集")}</div>
+                      {(formatRatingText(detail.rating) || formatHeatText(detail) || formatFavoriteText(detail.favorite_count) || formatPlayCountText(detail.play_count)) && (
+                        <div className="series-metrics-bar">
+                          {formatRatingText(detail.rating) && (
+                            <span className="series-metric-rating">
+                              <strong>★ {translateMetric(formatRatingText(detail.rating))}</strong>
+                              {formatRatingCountText(detail.rating_count) && <small>{translateMetric(formatRatingCountText(detail.rating_count))}</small>}
+                            </span>
+                          )}
+                          {formatHeatText(detail) && <span className="series-metric-item series-metric-heat">🔥 {translateMetric(formatHeatText(detail))}</span>}
+                          {formatFavoriteText(detail.favorite_count) && <span className="series-metric-item">{translateMetric(formatFavoriteText(detail.favorite_count))}</span>}
+                          {formatPlayCountText(detail.play_count) && <span className="series-metric-item">{translateMetric(formatPlayCountText(detail.play_count))}</span>}
+                        </div>
+                      )}
+                      {Array.isArray(detail.tags) && detail.tags.length > 0 && (
+                        <div className="series-metric-tags">
+                          {detail.tags.slice(0, 8).map(tag => <span key={tag} className="series-metric-tag">{translateMetric(tag)}</span>)}
+                        </div>
+                      )}
                       <SeriesQuickActions
                         seriesId={detail.series_id}
                         title={detail.series_title}
@@ -847,6 +934,9 @@ function Browse({ onNavigate, active = true }) {
                         className="browse-drawer-quick-actions"
                         onFeedback={(text, type) => showToast(text, type)}
                       />
+                      {!mobile && detail.description && (
+                        <p className="browse-drawer-desc">{detail.description}</p>
+                      )}
                       {detail.web_accessible_episodes != null && detail.web_accessible_episodes < detail.total && (
                         <div className="browse-drawer-sub">{t("网页源提供前 ")}{t(detail.web_accessible_episodes)}{t(" 集，后续集数自动尝试 App 片源。")}</div>
                       )}
