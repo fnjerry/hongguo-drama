@@ -1,7 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { formatMonthDay, t, translateMetric, translateSeasonLabel, useLanguage } from '../i18n';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { formatMonthDay, t, tc as rawTc, translateMetric, translateSeasonLabel, useLanguage } from '../i18n';
+const tc = v => (typeof rawTc === 'function' ? rawTc(v) : v);
 import { Calendar, Film, Play, RefreshCw } from './icons';
 import SeriesDetailDrawer from './SeriesDetailDrawer';
+import * as moduleCtx from '../moduleContext';
+const useModuleEnabled = id => (typeof moduleCtx?.useModuleEnabled === 'function' ? moduleCtx.useModuleEnabled(id) : true);
 import {
   formatRatingText,
   formatHeatText,
@@ -10,6 +13,14 @@ import {
   formatEpisodeText,
   patchCardPublicMetrics,
 } from './seriesMetrics.mjs';
+import {
+  applyPinnedDayOrder,
+  computeCalendarTotalLoaded,
+  readCalendarSnapshot,
+  shouldAcceptCalendarPayload,
+  stabilizeActiveDayOrder,
+  writeCalendarSnapshot,
+} from './calendarCache.mjs';
 import './Browse.css';
 import './NewDramas.css';
 
@@ -39,8 +50,13 @@ const RES_CATEGORIES = [
   { id: 'ai', label: 'AI剧' },
 ];
 
+const CALENDAR_DAY_INITIAL_VISIBLE = 36;
+const CALENDAR_DAY_PAGE_STEP = 48;
+
 export default function NewDramas({ active = true, onNavigate }) {
   useLanguage();
+  const accountEnabled = useModuleEnabled('hongguo_account');
+  const newDramasEnabled = useModuleEnabled('new_dramas');
   const [tab, setTab] = useState('recommend');
   const [detailSeries, setDetailSeries] = useState(null);
   const [notice, setNotice] = useState(null); // { text, type: 'info' | 'error', showLogin?: boolean }
@@ -69,18 +85,34 @@ export default function NewDramas({ active = true, onNavigate }) {
   const [selectedDateKey, setSelectedDateKey] = useState('');
   const [calLoading, setCalLoading] = useState(false);
   const [calLoadingMore, setCalLoadingMore] = useState(false);
+  const [calSyncing, setCalSyncing] = useState(false);
+  const [calRevalidating, setCalRevalidating] = useState(false);
   const [calHasMore, setCalHasMore] = useState(false);
   const [calPartial, setCalPartial] = useState(false);
   const [calPartialError, setCalPartialError] = useState('');
   const [calTotalLoaded, setCalTotalLoaded] = useState(0);
   const [calDateQuery, setCalDateQuery] = useState('');
   const [calDateQueryHint, setCalDateQueryHint] = useState('');
+  const [calVisibleCount, setCalVisibleCount] = useState(CALENDAR_DAY_INITIAL_VISIBLE);
+  const [calPinnedOrder, setCalPinnedOrder] = useState(null);
+  const [calScrolledTopBanner, setCalScrolledTopBanner] = useState(null);
   const [showAllUnscheduled, setShowAllUnscheduled] = useState(false);
   const [showAllUndated, setShowAllUndated] = useState(false);
   const [calError, setCalError] = useState('');
   const [calLoaded, setCalLoaded] = useState(false);
   const calReqRef = useRef(0);
+  const calSyncReqIdRef = useRef(0);
+  const calManualRefreshReqIdRef = useRef(0);
+  const calHasCompleteDataRef = useRef(false);
+  const calDaysRef = useRef([]);
+  const calTotalLoadedRef = useRef(0);
+  const calSelectedDateRef = useRef('');
+  const calPinnedOrderRef = useRef(null);
+  const calPageRef = useRef(null);
+  const calListRef = useRef(null);
+  const calScrollAnchorRef = useRef(null);
   const activeDateBtnRef = useRef(null);
+  const calListSentinelRef = useRef(null);
 
   // Tab 3: 新剧预约榜
   const [resCategory, setResCategory] = useState('all');
@@ -90,6 +122,8 @@ export default function NewDramas({ active = true, onNavigate }) {
   const [resLoading, setResLoading] = useState(false);
   const [resError, setResError] = useState('');
   const resReqRef = useRef(0);
+  const resListSentinelRef = useRef(null);
+  const resLoadingMoreRef = useRef(false);
 
   const showNotice = useCallback((text, type = 'info', showLogin = false) => {
     setNotice(text ? { text, type, showLogin } : null);
@@ -121,13 +155,27 @@ export default function NewDramas({ active = true, onNavigate }) {
         changed = true;
         return { ...day, items: patched };
       });
+      if (changed) calDaysRef.current = next;
       return changed ? next : prev;
     });
   }, []);
 
+  // 进入「新剧查询」页即静默预热设备身份（保海外直连且消除上新日历冷启注册等待）
+  useEffect(() => {
+    if (!active || !newDramasEnabled) return undefined;
+    window.electronAPI?.prewarmNewDramas?.().catch?.(() => {});
+    return undefined;
+  }, [active, newDramasEnabled]);
+
   // 同步当前登录态与已预约集合
   useEffect(() => {
-    if (!active || !window.electronAPI?.getAccountReservations) return undefined;
+    if (!active || !accountEnabled || !window.electronAPI?.getAccountReservations) {
+      if (!accountEnabled) {
+        setSignedIn(false);
+        setReservedIds(new Set());
+      }
+      return undefined;
+    }
     let cancelled = false;
     const syncReservations = () => {
       window.electronAPI.getAccountReservations({ online: false, offset: 0, count: 100 }).then((res) => {
@@ -186,18 +234,218 @@ export default function NewDramas({ active = true, onNavigate }) {
     }
   }, [gender, recGenre]);
 
-  const loadCalendar = useCallback(async ({ forceRefresh = false, loadMore = false, targetDateKey = '' } = {}) => {
+  const getCalendarScrollContext = useCallback(() => {
+    const listEl = calListRef.current;
+    const pageEl = calPageRef.current;
+    if (!listEl || typeof listEl.querySelectorAll !== 'function') return null;
+    const scrollEl = pageEl?.closest?.('.main-content') || null;
+    const scrollTop = scrollEl ? Number(scrollEl.scrollTop) || 0 : 0;
+    if (!scrollEl || scrollTop <= 20) return { scrollEl, scrollTop, seriesId: '', beforeTop: 0 };
+    const containerRect = typeof scrollEl.getBoundingClientRect === 'function'
+      ? scrollEl.getBoundingClientRect()
+      : { top: 0 };
+    const rows = listEl.querySelectorAll('li.new-drama-row[data-series-id]');
+    for (const row of rows) {
+      if (typeof row.getBoundingClientRect !== 'function') continue;
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > containerRect.top + 4) {
+        return {
+          scrollEl,
+          scrollTop,
+          seriesId: row.getAttribute('data-series-id') || '',
+          beforeTop: rect.top,
+        };
+      }
+    }
+    return { scrollEl, scrollTop, seriesId: '', beforeTop: 0 };
+  }, []);
+
+  const scrollCalendarToTop = useCallback(() => {
+    const scrollEl = calPageRef.current?.closest?.('.main-content') || null;
+    if (!scrollEl) return;
+    if (typeof scrollEl.scrollTo === 'function') {
+      scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+    } else {
+      scrollEl.scrollTop = 0;
+    }
+  }, []);
+
+  const applyCalendarPayload = useCallback((res, {
+    targetDateKey = '',
+    isLoadMore = false,
+    isManualRefresh = false,
+    fromSnapshot = false,
+  } = {}) => {
+    const decision = shouldAcceptCalendarPayload({
+      incoming: res,
+      hasCompleteData: calHasCompleteDataRef.current,
+      isLoadMore,
+      currentTotal: calTotalLoadedRef.current,
+    });
+    if (!decision.accept) {
+      if (decision.reason === 'ignore-degraded-partial' || decision.reason === 'ignore-empty-regression') {
+        setCalPartial(true);
+        setCalPartialError(res?.partialError || '刷新排期失败，仍显示已缓存排期，请重试。');
+        setCalRevalidating(false);
+        setCalSyncing(false);
+      }
+      return false;
+    }
+
+    const days = Array.isArray(res?.days) ? res.days : [];
+    const unscheduled = Array.isArray(res?.unscheduled) ? res.unscheduled : [];
+    const undatedReleased = Array.isArray(res?.undatedReleased) ? res.undatedReleased : [];
+    const nextTotal = computeCalendarTotalLoaded(res);
+    const prevDays = calDaysRef.current;
+    const prevSelected = calSelectedDateRef.current;
+
+    let nextSelected = prevSelected;
+    if (targetDateKey) {
+      if (days.some(d => d.dateKey === targetDateKey)) {
+        nextSelected = targetDateKey;
+        setCalDateQueryHint('');
+      } else {
+        setCalDateQueryHint(targetDateKey);
+      }
+    } else if (!prevSelected || !days.some(d => d.dateKey === prevSelected)) {
+      const today = days.find(d => d.isToday);
+      if (today) {
+        nextSelected = today.dateKey;
+      } else {
+        const future = days.find(d => d.isFuture);
+        nextSelected = future ? future.dateKey : (days[days.length - 1]?.dateKey || '');
+      }
+    }
+
+    // 同日期更新时避免列表顶跳：已向下滚动则按锚点行补偿 scrollTop，停留在顶部则锁定既有顺序并提示置顶查看
+    if (!fromSnapshot && !isLoadMore && prevSelected && nextSelected === prevSelected && prevDays.length > 0) {
+      const prevDay = prevDays.find(d => d.dateKey === prevSelected);
+      const nextDay = days.find(d => d.dateKey === nextSelected);
+      const prevItems = Array.isArray(prevDay?.items) ? prevDay.items : [];
+      const nextItems = Array.isArray(nextDay?.items) ? nextDay.items : [];
+      const scrollCtx = getCalendarScrollContext();
+
+      if (scrollCtx && scrollCtx.scrollTop > 20 && scrollCtx.seriesId && nextItems.length > 0) {
+        const anchorNextIdx = nextItems.findIndex(item => String(item?.series_id ?? '') === scrollCtx.seriesId);
+        if (anchorNextIdx >= 0) {
+          calScrollAnchorRef.current = {
+            scrollEl: scrollCtx.scrollEl,
+            seriesId: scrollCtx.seriesId,
+            beforeTop: scrollCtx.beforeTop,
+            dateKey: nextSelected,
+          };
+          setCalVisibleCount(prev => Math.max(prev, anchorNextIdx + 12));
+          const prevOrder = calPinnedOrderRef.current?.dateKey === nextSelected
+            ? applyPinnedDayOrder(prevItems, calPinnedOrderRef.current.pinnedIds)
+            : prevItems;
+          const anchorPrevIdx = prevOrder.findIndex(item => String(item?.series_id ?? '') === scrollCtx.seriesId);
+          if (anchorPrevIdx >= 0 && anchorNextIdx > anchorPrevIdx) {
+            setCalScrolledTopBanner({ dateKey: nextSelected, count: anchorNextIdx - anchorPrevIdx });
+          } else {
+            setCalScrolledTopBanner(null);
+          }
+        }
+        calPinnedOrderRef.current = null;
+        setCalPinnedOrder(null);
+      } else if (!isManualRefresh && prevItems.length > 0 && nextItems.length > 0) {
+        const existingPinned = calPinnedOrderRef.current?.dateKey === nextSelected
+          ? calPinnedOrderRef.current.pinnedIds
+          : null;
+        const stabilized = stabilizeActiveDayOrder(prevItems, nextItems, existingPinned);
+        if (stabilized.pinnedIds && stabilized.pendingTopCount > 0) {
+          const nextPinned = {
+            dateKey: nextSelected,
+            pinnedIds: stabilized.pinnedIds,
+            pendingTopCount: stabilized.pendingTopCount,
+          };
+          calPinnedOrderRef.current = nextPinned;
+          setCalPinnedOrder(nextPinned);
+        } else {
+          calPinnedOrderRef.current = null;
+          setCalPinnedOrder(null);
+        }
+        setCalScrolledTopBanner(null);
+      } else {
+        calPinnedOrderRef.current = null;
+        setCalPinnedOrder(null);
+        setCalScrolledTopBanner(null);
+      }
+    } else if (fromSnapshot || isManualRefresh || nextSelected !== prevSelected) {
+      calPinnedOrderRef.current = null;
+      setCalPinnedOrder(null);
+      setCalScrolledTopBanner(null);
+    }
+
+    calDaysRef.current = days;
+    calTotalLoadedRef.current = nextTotal;
+    calSelectedDateRef.current = nextSelected;
+    setCalDays(days);
+    setCalUnscheduled(unscheduled);
+    setCalUndatedReleased(undatedReleased);
+    setCalTodayKey(res?.todayKey || '');
+    setCalHasMore(Boolean(res?.hasMore));
+    setCalSyncing(Boolean(res?.syncing));
+    setCalPartial(Boolean(res?.partial));
+    setCalPartialError(res?.partial ? (res?.partialError || '部分数据加载失败，当前展示的剧集或日期可能不完整，请重试。') : '');
+    setCalTotalLoaded(nextTotal);
+    setCalLoaded(true);
+    setSelectedDateKey(nextSelected);
+
+    if (!res?.syncing) {
+      if (!fromSnapshot) setCalRevalidating(false);
+      if (!res?.partial && days.length > 0 && nextTotal > 0) {
+        calHasCompleteDataRef.current = true;
+        if (!fromSnapshot) {
+          writeCalendarSnapshot(res);
+        }
+      }
+    }
+    return true;
+  }, [getCalendarScrollContext]);
+
+  // 订阅后台 Phase 2 / SSR 渐进更新（按 requestId 代次严格隔离，不串台、不覆盖新刷新）
+  useEffect(() => {
+    if (!window.electronAPI?.onNewDramaCalendarUpdate) return undefined;
+    const off = window.electronAPI.onNewDramaCalendarUpdate((payload) => {
+      if (!payload || !payload.success) return;
+      if (payload.requestId !== calSyncReqIdRef.current) return;
+      applyCalendarPayload(payload, {
+        isManualRefresh: payload.requestId === calManualRefreshReqIdRef.current,
+      });
+    });
+    return () => { off?.(); };
+  }, [applyCalendarPayload]);
+
+  const loadCalendar = useCallback(async ({
+    forceRefresh = false,
+    loadMore = false,
+    targetDateKey = '',
+    backgroundRevalidate = false,
+  } = {}) => {
     if (!window.electronAPI?.getNewDramaCalendar) return;
     const req = ++calReqRef.current;
+    const supportsProgressive = typeof window.electronAPI?.onNewDramaCalendarUpdate === 'function';
+    const preserveExisting = !loadMore && (backgroundRevalidate || (forceRefresh && calHasCompleteDataRef.current));
     if (loadMore) {
       setCalLoadingMore(true);
     } else {
-      setCalLoading(true);
+      calSyncReqIdRef.current = req;
+      calManualRefreshReqIdRef.current = forceRefresh ? req : 0;
       setCalError('');
+      if (preserveExisting) {
+        setCalRevalidating(true);
+      } else {
+        setCalLoading(true);
+        setCalSyncing(false);
+        setCalRevalidating(false);
+      }
       if (forceRefresh) {
         setShowAllUnscheduled(false);
         setShowAllUndated(false);
         setCalDateQueryHint('');
+        if (!preserveExisting) {
+          setCalVisibleCount(CALENDAR_DAY_INITIAL_VISIBLE);
+        }
       }
     }
     try {
@@ -205,44 +453,30 @@ export default function NewDramas({ active = true, onNavigate }) {
         forceRefresh,
         loadMore,
         ...(targetDateKey ? { targetDateKey } : {}),
+        ...(!loadMore && supportsProgressive ? { progressive: true, requestId: req } : {}),
       });
       if (req !== calReqRef.current) return;
       if (!res?.success) throw new Error(res?.error || '上新日历加载失败，请重试');
-      const days = Array.isArray(res.days) ? res.days : [];
-      const unscheduled = Array.isArray(res.unscheduled) ? res.unscheduled : [];
-      const undatedReleased = Array.isArray(res.undatedReleased) ? res.undatedReleased : [];
-      setCalDays(days);
-      setCalUnscheduled(unscheduled);
-      setCalUndatedReleased(undatedReleased);
-      setCalTodayKey(res.todayKey || '');
-      setCalHasMore(Boolean(res.hasMore));
-      setCalPartial(Boolean(res.partial));
-      setCalPartialError(res.partial ? (res.partialError || '部分数据加载失败，当前展示的剧集或日期可能不完整，请重试。') : '');
-      setCalTotalLoaded(Number(res.totalLoaded) || 0);
-      setCalLoaded(true);
-      if (targetDateKey) {
-        if (days.some(d => d.dateKey === targetDateKey)) {
-          setSelectedDateKey(targetDateKey);
-          setCalDateQueryHint('');
-        } else {
-          setCalDateQueryHint(targetDateKey);
-        }
-      } else {
-        setSelectedDateKey(prev => {
-          if (prev && days.some(d => d.dateKey === prev)) return prev;
-          const today = days.find(d => d.isToday);
-          if (today) return today.dateKey;
-          const future = days.find(d => d.isFuture);
-          if (future) return future.dateKey;
-          return days[days.length - 1]?.dateKey || '';
-        });
+      const applied = applyCalendarPayload(res, {
+        targetDateKey,
+        isLoadMore: loadMore,
+        isManualRefresh: forceRefresh,
+      });
+      if (!applied && (!res?.syncing || !supportsProgressive)) {
+        setCalRevalidating(false);
       }
     } catch (error) {
       if (req === calReqRef.current) {
         if (loadMore) {
           setCalPartial(true);
           setCalPartialError(error?.message || '部分数据加载失败，未能加载更多排期，请重试。');
+        } else if (calHasCompleteDataRef.current) {
+          setCalRevalidating(false);
+          setCalPartial(true);
+          setCalPartialError(error?.message || '刷新排期失败，仍显示已缓存排期，请重试。');
         } else {
+          setCalSyncing(false);
+          setCalRevalidating(false);
           setCalError(error?.message || '上新日历加载失败，请重试');
         }
       }
@@ -252,7 +486,7 @@ export default function NewDramas({ active = true, onNavigate }) {
         setCalLoadingMore(false);
       }
     }
-  }, []);
+  }, [applyCalendarPayload]);
 
   const handleDateQueryChange = (dateValue) => {
     setCalDateQuery(dateValue);
@@ -261,6 +495,7 @@ export default function NewDramas({ active = true, onNavigate }) {
       return;
     }
     if (calDays.some(d => d.dateKey === dateValue)) {
+      calSelectedDateRef.current = dateValue;
       setSelectedDateKey(dateValue);
       setCalDateQueryHint('');
     } else if (calHasMore) {
@@ -272,6 +507,7 @@ export default function NewDramas({ active = true, onNavigate }) {
 
   const handleJumpToday = () => {
     if (!calTodayKey || !calDays.some(d => d.dateKey === calTodayKey)) return;
+    calSelectedDateRef.current = calTodayKey;
     setSelectedDateKey(calTodayKey);
     setCalDateQuery('');
     setCalDateQueryHint('');
@@ -279,7 +515,9 @@ export default function NewDramas({ active = true, onNavigate }) {
 
   const loadReservations = useCallback(async ({ page = 1, append = false, forceRefresh = false, nextCategory = resCategory } = {}) => {
     if (!window.electronAPI?.getNewDramaReservations) return;
+    if (append && resLoadingMoreRef.current) return;
     const req = ++resReqRef.current;
+    resLoadingMoreRef.current = true;
     setResLoading(true);
     setResError('');
     try {
@@ -294,34 +532,48 @@ export default function NewDramas({ active = true, onNavigate }) {
       setResItems(prev => {
         if (!append) return incoming;
         const seen = new Set(prev.map(i => String(i.series_id)));
-        return [...prev, ...incoming.filter(i => !seen.has(String(i.series_id)))];
+        const fresh = incoming.filter(i => !seen.has(String(i.series_id)));
+        return fresh.length ? [...prev, ...fresh] : prev;
       });
       setResPage(res.page || page);
-      setResHasMore(Boolean(res.hasMore));
+      setResHasMore(Boolean(res.hasMore) && (!append || incoming.length > 0));
     } catch (error) {
       if (req === resReqRef.current) setResError(error?.message || '新剧预约榜加载失败，请重试');
     } finally {
-      if (req === resReqRef.current) setResLoading(false);
+      if (req === resReqRef.current) {
+        resLoadingMoreRef.current = false;
+        setResLoading(false);
+      }
     }
   }, [resCategory]);
 
-  // 首次激活按当前标签拉取数据
+  // 首次激活按当前标签拉取数据（上新日历优先 0ms 渲染有效 SWR 快照，再后台静默刷新）
   useEffect(() => {
     if (!active) return;
     if (tab === 'recommend' && !recItems.length && !recLoading && !recError) {
       void loadRecommendations({ page: 1, append: false });
     } else if (tab === 'calendar' && !calLoaded && !calLoading && !calError) {
-      void loadCalendar();
+      const snapshot = readCalendarSnapshot();
+      if (snapshot) {
+        applyCalendarPayload(snapshot, { fromSnapshot: true });
+        setCalRevalidating(true);
+        void loadCalendar({ backgroundRevalidate: true });
+      } else {
+        void loadCalendar();
+      }
     } else if (tab === 'reservations' && !resItems.length && !resLoading && !resError) {
       void loadReservations({ page: 1, append: false });
     }
-  }, [active, tab, recItems.length, recLoading, recError, calLoaded, calLoading, calError, resItems.length, resLoading, resError, loadRecommendations, loadCalendar, loadReservations]);
+  }, [active, tab, recItems.length, recLoading, recError, calLoaded, calLoading, calError, resItems.length, resLoading, resError, loadRecommendations, loadCalendar, loadReservations, applyCalendarPayload]);
 
   const handleRefresh = () => {
     showNotice('');
     if (tab === 'recommend') void loadRecommendations({ page: 1, append: false, forceRefresh: true });
     else if (tab === 'calendar') void loadCalendar({ forceRefresh: true });
-    else void loadReservations({ page: 1, append: false, forceRefresh: true });
+    else {
+      resLoadingMoreRef.current = false;
+      void loadReservations({ page: 1, append: false, forceRefresh: true });
+    }
   };
 
   const switchGender = (next) => {
@@ -338,7 +590,12 @@ export default function NewDramas({ active = true, onNavigate }) {
 
   const switchResCategory = (next) => {
     if (next === resCategory) return;
+    resLoadingMoreRef.current = false;
     setResCategory(next);
+    setResItems([]);
+    setResPage(1);
+    setResHasMore(false);
+    setResError('');
     void loadReservations({ page: 1, append: false, nextCategory: next });
   };
 
@@ -366,7 +623,7 @@ export default function NewDramas({ active = true, onNavigate }) {
         else next.delete(id);
         return next;
       });
-      showNotice(nextReserved ? t('已预约《{0}》', [item.series_title]) : t('已取消预约《{0}》', [item.series_title]), 'info');
+      showNotice(nextReserved ? t('已预约《{0}》', [tc(item.series_title)]) : t('已取消预约《{0}》', [tc(item.series_title)]), 'info');
     } catch (error) {
       showNotice(error?.message || '预约操作失败，请先登录红果账号', 'error', true);
     } finally {
@@ -399,7 +656,80 @@ export default function NewDramas({ active = true, onNavigate }) {
     activeDateBtnRef.current?.scrollIntoView?.({ inline: 'center', block: 'nearest', behavior: 'smooth' });
   }, [active, tab, selectedDateKey]);
 
+  useEffect(() => {
+    calSelectedDateRef.current = selectedDateKey;
+    setCalVisibleCount(CALENDAR_DAY_INITIAL_VISIBLE);
+    setCalPinnedOrder(prev => {
+      const next = prev && prev.dateKey === selectedDateKey ? prev : null;
+      calPinnedOrderRef.current = next;
+      return next;
+    });
+    setCalScrolledTopBanner(prev => (prev && prev.dateKey === selectedDateKey ? prev : null));
+  }, [selectedDateKey]);
+
+  useLayoutEffect(() => {
+    const pending = calScrollAnchorRef.current;
+    if (!pending || pending.dateKey !== selectedDateKey) return;
+    calScrollAnchorRef.current = null;
+    const listEl = calListRef.current;
+    if (!listEl || typeof listEl.querySelector !== 'function') return;
+    const safeId = pending.seriesId.replace(/["\\]/g, '');
+    const row = listEl.querySelector(`li.new-drama-row[data-series-id="${safeId}"]`);
+    if (!row || typeof row.getBoundingClientRect !== 'function') return;
+    const afterTop = row.getBoundingClientRect().top;
+    const delta = afterTop - pending.beforeTop;
+    if (Math.abs(delta) > 1 && pending.scrollEl) {
+      pending.scrollEl.scrollTop += delta;
+    }
+  }, [calDays, calVisibleCount, selectedDateKey]);
+
   const activeDay = calDays.find(d => d.dateKey === selectedDateKey) || calDays[0] || null;
+  const isPinnedForActiveDay = Boolean(
+    calPinnedOrder
+    && activeDay?.dateKey
+    && calPinnedOrder.dateKey === activeDay.dateKey
+    && calPinnedOrder.pendingTopCount > 0,
+  );
+  const displayActiveItems = useMemo(() => {
+    const items = Array.isArray(activeDay?.items) ? activeDay.items : [];
+    if (!isPinnedForActiveDay) return items;
+    return applyPinnedDayOrder(items, calPinnedOrder.pinnedIds);
+  }, [activeDay?.items, isPinnedForActiveDay, calPinnedOrder]);
+  const activeDayTotal = displayActiveItems.length;
+  const visibleActiveItems = activeDayTotal > 0 ? displayActiveItems.slice(0, calVisibleCount) : [];
+  const remainingActiveItems = Math.max(0, activeDayTotal - visibleActiveItems.length);
+  const activeDayCanFetchMore = Boolean(activeDay?.hasMore);
+
+  // 主日历列表滚动触底自动分批追加（先展开本地切片，本地见底且当日仍有远程分页时自动拉取下一批）
+  useEffect(() => {
+    if (!active || tab !== 'calendar' || (remainingActiveItems <= 0 && !activeDayCanFetchMore)) return undefined;
+    const sentinel = calListSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver !== 'function') return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (remainingActiveItems > 0) {
+        setCalVisibleCount(prev => prev + CALENDAR_DAY_PAGE_STEP);
+      } else if (activeDay?.dateKey && activeDay.hasMore && !calLoading && !calLoadingMore && !calSyncing && !calRevalidating) {
+        void loadCalendar({ loadMore: true, targetDateKey: activeDay.dateKey });
+      }
+    }, { rootMargin: '400px 0px' });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [active, tab, remainingActiveItems, activeDayCanFetchMore, activeDay?.dateKey, activeDay?.hasMore, calLoading, calLoadingMore, calSyncing, calRevalidating, loadCalendar]);
+
+  // 「新剧预约」滚动触底自动加载更多（加载中防重入、无更多数据或加载失败时停止自动触发，切页/切筛选后正常重置）
+  useEffect(() => {
+    if (!active || tab !== 'reservations' || !resHasMore || resLoading || resError || !resItems.length) return undefined;
+    const sentinel = resListSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver !== 'function') return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (resLoadingMoreRef.current) return;
+      void loadReservations({ page: resPage + 1, append: true });
+    }, { rootMargin: '400px 0px' });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [active, tab, resHasMore, resLoading, resError, resItems.length, resPage, loadReservations]);
 
   const renderHorizontalRow = (item, { showRank = false } = {}) => {
     const id = String(item.series_id);
@@ -411,46 +741,48 @@ export default function NewDramas({ active = true, onNavigate }) {
     const playText = formatPlayCountText(item.play_count);
     const epText = formatEpisodeText(item);
     const scheduleLabel = isUpcoming
-      ? [
-          t('待上线'),
-          item.publish_time_text ? t('预计 {0} 上线', [formatMonthDay(item.publish_time_text)]) : (item.schedule_text ? t(item.schedule_text) : ''),
-        ].filter(Boolean).join(' · ')
-      : [
-          t('已上线'),
-          formatMonthDay(item.publish_time_text),
-        ].filter(Boolean).join(' · ');
+      ? (item.publish_time_text
+        ? t('预计 {0} 上线', [formatMonthDay(item.publish_time_text)])
+        : (item.schedule_text ? tc(t(item.schedule_text)) : ''))
+      : formatMonthDay(item.publish_time_text);
 
     return (
-      <li key={id} className="new-drama-row">
-        {showRank && (
-          <span className={`new-drama-rank ${item.rank >= 1 && item.rank <= 3 ? 'is-top' : ''}`}>
-            {item.rank > 0 ? item.rank : '·'}
-          </span>
-        )}
-        <button type="button" className="new-drama-row-cover" onClick={() => setDetailSeries(item)} aria-label={t(`查看《${item.series_title}》详情`)}>
-          {item.cover ? (
-            <img src={item.cover} alt={item.series_title} loading="lazy" />
-          ) : (
-            <div className="cover-placeholder"><Film size={20} /></div>
-          )}
-        </button>
-        <div className="new-drama-row-body">
-          <h3 className="new-drama-row-title">
-            <button type="button" onClick={() => setDetailSeries(item)}>{item.series_title}</button>
-            {isUpcoming ? <span className="badge-preview">{t('待上线')}</span> : <span className="badge">{t('已上线')}</span>}
-          </h3>
-          {Array.isArray(item.tags) && item.tags.length > 0 && (
-            <div className="new-drama-row-tags">{item.tags.map(tag => translateMetric(tag)).join(' · ')}</div>
-          )}
-          {item.description && <p className="new-drama-row-desc">{item.description}</p>}
-          <div className="new-drama-row-meta">
-            <span className="new-drama-schedule">{scheduleLabel}</span>
-            {item.reservation_text && <span>{translateMetric(item.reservation_text)}</span>}
-            {epText && <span>{t(epText)}</span>}
-            {ratingText && <span className="browse-metric-rating">★ {translateMetric(ratingText)}</span>}
-            {heatText && <span className="series-metric-heat">{translateMetric(heatText)}</span>}
-            {favText && <span>{translateMetric(favText)}</span>}
-            {!isUpcoming && playText && <span>{translateMetric(playText)}</span>}
+      <li key={id} data-series-id={id} className="new-drama-row">
+        <div className="new-drama-row-main">
+          <button type="button" className="new-drama-row-cover" onClick={() => setDetailSeries(item)} aria-label={t(`查看《${item.series_title}》详情`)}>
+            {showRank && (
+              <span className={`new-drama-rank ${item.rank >= 1 && item.rank <= 3 ? 'is-top' : ''}`}>
+                {item.rank > 0 ? item.rank : '·'}
+              </span>
+            )}
+            {item.cover ? (
+              <img src={item.cover} alt={tc(item.series_title)} loading="lazy" />
+            ) : (
+              <div className="cover-placeholder"><Film size={20} /></div>
+            )}
+          </button>
+          <div className="new-drama-row-body">
+            <h3 className="new-drama-row-title">
+              <button type="button" title={tc(item.series_title)} onClick={() => setDetailSeries(item)}>{tc(item.series_title)}</button>
+            </h3>
+            <div className="new-drama-row-status">
+              {isUpcoming ? <span className="badge-preview">{t('待上线')}</span> : <span className="badge">{t('已上线')}</span>}
+              {scheduleLabel && <span className="new-drama-schedule" title={scheduleLabel}>{scheduleLabel}</span>}
+            </div>
+            {Array.isArray(item.tags) && item.tags.length > 0 && (
+              <div className="new-drama-row-tags" title={item.tags.map(tag => translateMetric(tag)).join(' · ')}>{item.tags.map(tag => translateMetric(tag)).join(' · ')}</div>
+            )}
+            {item.description && <p className="new-drama-row-desc" title={tc(item.description)}>{tc(item.description)}</p>}
+            {(item.reservation_text || epText || ratingText || heatText || favText || (!isUpcoming && playText)) && (
+              <div className="new-drama-row-meta">
+                {item.reservation_text && <span>{translateMetric(item.reservation_text)}</span>}
+                {epText && <span>{t(epText)}</span>}
+                {ratingText && <span className="browse-metric-rating">★ {translateMetric(ratingText)}</span>}
+                {heatText && <span className="series-metric-heat">{translateMetric(heatText)}</span>}
+                {favText && <span>{translateMetric(favText)}</span>}
+                {!isUpcoming && playText && <span>{translateMetric(playText)}</span>}
+              </div>
+            )}
           </div>
         </div>
         <div className="new-drama-row-actions">
@@ -471,7 +803,7 @@ export default function NewDramas({ active = true, onNavigate }) {
             <>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn btn-sm new-drama-play-btn"
                 disabled={openingId === id}
                 onClick={() => playNow(item)}
               >
@@ -486,10 +818,11 @@ export default function NewDramas({ active = true, onNavigate }) {
     );
   };
 
-  const isBusy = tab === 'recommend' ? recLoading : tab === 'calendar' ? (calLoading || calLoadingMore) : resLoading;
+  const isBusy = tab === 'recommend' ? recLoading : tab === 'calendar' ? (calLoading || calLoadingMore || calRevalidating) : resLoading;
+  const calendarTotalCount = calTotalLoaded || calDays.reduce((sum, day) => sum + (Number(day.count) || 0), 0) + calUnscheduled.length + calUndatedReleased.length;
 
   return (
-    <section className="new-dramas-page" aria-label={t('新剧查询')}>
+    <section ref={calPageRef} className="new-dramas-page" aria-label={t('新剧查询')}>
       <header className="new-dramas-header">
         <div className="new-dramas-title-row">
           <h2>{t('新剧查询')}</h2>
@@ -517,7 +850,7 @@ export default function NewDramas({ active = true, onNavigate }) {
       {notice && (
         <div className={`new-dramas-notice ${notice.type === 'error' ? 'is-error' : ''}`} role={notice.type === 'error' ? 'alert' : 'status'}>
           <span>{t(notice.text)}</span>
-          {notice.showLogin && onNavigate && (
+          {notice.showLogin && accountEnabled && onNavigate && (
             <button type="button" className="btn btn-primary btn-sm" onClick={() => onNavigate('account')}>{t('去红果账号登录')}</button>
           )}
         </div>
@@ -581,10 +914,10 @@ export default function NewDramas({ active = true, onNavigate }) {
                   const favText = formatFavoriteText(item.favorite_count);
                   const epText = formatEpisodeText(item);
                   const coverMetric = heatText || playText;
-                  const topBadge = (item.season_badge ? translateSeasonLabel(item.season_badge) : '') || (item.released_today ? t('今日上新') : '');
+                  const topBadge = (item.season_badge ? tc(translateSeasonLabel(item.season_badge)) : '') || (item.released_today ? t('今日上新') : '');
                   return (
                     <div className="new-drama-card-item" key={item.series_id}>
-                      <button type="button" className="new-drama-card" onClick={() => setDetailSeries(item)} title={item.series_title}>
+                      <button type="button" className="new-drama-card" onClick={() => setDetailSeries(item)} title={tc(item.series_title)}>
                         <div className="browse-cover">
                           {topBadge && (
                             <span className={`new-drama-season-badge ${!item.season_badge && item.released_today ? 'is-today' : ''}`}>
@@ -592,7 +925,7 @@ export default function NewDramas({ active = true, onNavigate }) {
                             </span>
                           )}
                           {item.cover ? (
-                            <img src={item.cover} alt={item.series_title} loading="lazy" />
+                            <img src={item.cover} alt={tc(item.series_title)} loading="lazy" />
                           ) : (
                             <div className="cover-placeholder"><Film size={22} /></div>
                           )}
@@ -604,7 +937,7 @@ export default function NewDramas({ active = true, onNavigate }) {
                             <span className="browse-hover-play"><Play size={16} />{t('查看')}</span>
                           </div>
                         </div>
-                        <div className="browse-card-title">{item.series_title}</div>
+                        <div className="browse-card-title">{tc(item.series_title)}</div>
                         {Array.isArray(item.tags) && item.tags.length > 0 && (
                           <div className="browse-card-tags">
                             {item.tags.slice(0, 2).map(tag => <span key={tag} className="browse-tag">{translateMetric(tag)}</span>)}
@@ -687,12 +1020,21 @@ export default function NewDramas({ active = true, onNavigate }) {
               )}
 
               <div className="new-calendar-toolbar">
-                <span className="browse-stat">
-                  {t('已加载 {0} 个日期 · 共 {1} 部', [
-                    calDays.length,
-                    calTotalLoaded || calDays.reduce((sum, day) => sum + (Number(day.count) || 0), 0) + calUnscheduled.length + calUndatedReleased.length,
-                  ])}
-                </span>
+                <div className="new-calendar-stat-group">
+                  <span className="browse-stat">
+                    {calSyncing
+                      ? (calendarTotalCount > 0
+                        ? t('已加载 {0} 个日期 · 已就绪 {1}+ 部', [calDays.length, calendarTotalCount])
+                        : t('已加载 {0} 个日期', [calDays.length]))
+                      : t('已加载 {0} 个日期 · 共 {1} 部', [calDays.length, calendarTotalCount])}
+                  </span>
+                  {(calSyncing || calRevalidating) && (
+                    <span className="new-calendar-syncing" role="status">
+                      <RefreshCw size={12} className="spin" />
+                      {t(calSyncing ? '正在同步全量排期…' : '正在更新排期…')}
+                    </span>
+                  )}
+                </div>
                 <div className="new-calendar-controls">
                   <label className="new-calendar-date-query">
                     <span>{t('按日期查看')}</span>
@@ -732,6 +1074,10 @@ export default function NewDramas({ active = true, onNavigate }) {
                   <div className="new-calendar-dates" role="tablist" aria-label={t('选择上新日期')}>
                     {calDays.map(day => {
                       const label = day.isToday ? t('今天') : day.isTomorrow ? t('明天') : t(day.weekday);
+                      const dayCount = Number(day.count) || 0;
+                      const isDayPending = calSyncing && (day.loaded === false || dayCount === 0);
+                      const isDaySyncingCount = calSyncing && !isDayPending;
+                      const showPlusCount = isDaySyncingCount || Boolean(day.hasMore);
                       return (
                         <button
                           key={day.dateKey}
@@ -741,24 +1087,92 @@ export default function NewDramas({ active = true, onNavigate }) {
                           aria-selected={activeDay?.dateKey === day.dateKey}
                           className={`new-calendar-date-btn ${activeDay?.dateKey === day.dateKey ? 'active' : ''}`}
                           onClick={() => {
+                            calSelectedDateRef.current = day.dateKey;
                             setSelectedDateKey(day.dateKey);
                             setCalDateQueryHint('');
-                            if ((!Array.isArray(day.items) || day.items.length === 0) && calHasMore && !calLoading && !calLoadingMore) {
+                            if ((!Array.isArray(day.items) || day.items.length === 0) && (calHasMore || calSyncing) && !calLoading && !calLoadingMore) {
                               void loadCalendar({ loadMore: true, targetDateKey: day.dateKey });
                             }
                           }}
                         >
                           <span className="day-week">{label}</span>
                           <span className="day-md">{formatMonthDay(day.md)}</span>
-                          <span className="day-count">{t('{0} 部', [day.count])}</span>
+                          <span
+                            className={`day-count${isDayPending ? ' is-pending' : isDaySyncingCount ? ' is-syncing' : ''}`}
+                            aria-label={isDayPending ? t('同步中') : undefined}
+                          >
+                            {isDayPending ? '…' : showPlusCount ? t('{0}+ 部', [dayCount]) : t('{0} 部', [dayCount])}
+                          </span>
                         </button>
                       );
                     })}
                   </div>
                   {activeDay && (
-                    <ul className="new-dramas-list">
-                      {activeDay.items.map(item => renderHorizontalRow(item))}
-                    </ul>
+                    <>
+                      {isPinnedForActiveDay ? (
+                        <div className="new-calendar-update-banner" role="status">
+                          <span>{t('已同步最新排期，顶部新增 {0} 部剧集', [calPinnedOrder.pendingTopCount])}</span>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              calPinnedOrderRef.current = null;
+                              setCalPinnedOrder(null);
+                              setCalScrolledTopBanner(null);
+                              scrollCalendarToTop();
+                            }}
+                          >
+                            {t('置顶查看')}
+                          </button>
+                        </div>
+                      ) : calScrolledTopBanner && activeDay?.dateKey === calScrolledTopBanner.dateKey && calScrolledTopBanner.count > 0 ? (
+                        <div className="new-calendar-update-banner" role="status">
+                          <span>{t('已同步最新排期，顶部新增 {0} 部剧集', [calScrolledTopBanner.count])}</span>
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => {
+                              setCalScrolledTopBanner(null);
+                              scrollCalendarToTop();
+                            }}
+                          >
+                            {t('回到顶部')}
+                          </button>
+                        </div>
+                      ) : null}
+                      {visibleActiveItems.length === 0 && calSyncing ? (
+                        <div className="new-dramas-state new-calendar-day-syncing" role="status">
+                          <RefreshCw size={20} className="spin" />
+                          <p>{t('正在同步该日排期…')}</p>
+                        </div>
+                      ) : (
+                        <ul ref={calListRef} className="new-dramas-list">
+                          {visibleActiveItems.map(item => renderHorizontalRow(item))}
+                        </ul>
+                      )}
+                      {(remainingActiveItems > 0 || activeDayCanFetchMore) && (
+                        <div ref={calListSentinelRef} className="new-dramas-more">
+                          {remainingActiveItems > 0 ? (
+                            <button
+                              type="button"
+                              className="btn btn-outline btn-sm"
+                              onClick={() => setCalVisibleCount(prev => prev + CALENDAR_DAY_PAGE_STEP)}
+                            >
+                              {t('显示更多（剩余 {0} 部）', [remainingActiveItems])}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-outline btn-sm"
+                              disabled={calLoading || calLoadingMore || calSyncing || calRevalidating}
+                              onClick={() => loadCalendar({ loadMore: true, targetDateKey: activeDay.dateKey })}
+                            >
+                              {t(calLoadingMore ? '加载中…' : '加载更多排期')}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
                   )}
                 </>
               ) : (
@@ -766,22 +1180,6 @@ export default function NewDramas({ active = true, onNavigate }) {
                   <Calendar size={28} />
                   <h3>{t('暂无按日期归档的上新排期')}</h3>
                   <p>{t('可切换到「新剧推荐」或「新剧预约」查看最新剧集。')}</p>
-                </div>
-              )}
-
-              {calHasMore && (
-                <div className="new-dramas-more">
-                  <button
-                    type="button"
-                    className="btn btn-outline"
-                    disabled={calLoading || calLoadingMore}
-                    onClick={() => loadCalendar({
-                      loadMore: true,
-                      ...(activeDay?.hasMore ? { targetDateKey: activeDay.dateKey } : {}),
-                    })}
-                  >
-                    {t(calLoadingMore ? '加载中…' : '加载更多排期')}
-                  </button>
                 </div>
               )}
 
@@ -873,16 +1271,34 @@ export default function NewDramas({ active = true, onNavigate }) {
               <ul className="new-dramas-list">
                 {resItems.map(item => renderHorizontalRow(item, { showRank: true }))}
               </ul>
-              {resHasMore && (
-                <div className="new-dramas-more">
-                  <button
-                    type="button"
-                    className="btn btn-outline"
-                    disabled={resLoading}
-                    onClick={() => loadReservations({ page: resPage + 1, append: true })}
-                  >
-                    {t(resLoading ? '加载中…' : '加载更多')}
-                  </button>
+              {resHasMore ? (
+                <div ref={resListSentinelRef} className="new-dramas-more">
+                  {resError ? (
+                    <div className="new-dramas-more-error" role="alert">
+                      <span>{t(resError)}</span>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={resLoading}
+                        onClick={() => loadReservations({ page: resPage + 1, append: true })}
+                      >
+                        {t('重试')}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      disabled={resLoading}
+                      onClick={() => loadReservations({ page: resPage + 1, append: true })}
+                    >
+                      {t(resLoading ? '正在加载更多…' : '加载更多')}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="new-dramas-more" role="status">
+                  <span className="browse-stat">{t('已加载全部 {0} 部预约新剧', [resItems.length])}</span>
                 </div>
               )}
             </>

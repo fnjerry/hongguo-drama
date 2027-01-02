@@ -172,6 +172,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   dislikeSeries: (seriesId, disliked) => ipcRenderer.invoke('dislike-series', seriesId, disliked),
   saveTastePreferences: (payload) => ipcRenderer.invoke('save-taste-preferences', payload),
   searchSeries: (keyword, options) => ipcRenderer.invoke('search-series', keyword, options),
+  onSearchSeriesUpdate: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('search-series-update', listener);
+    return () => ipcRenderer.removeListener('search-series-update', listener);
+  },
   searchSeriesMore: (keyword, options) => ipcRenderer.invoke('search-series-more', keyword, options),
   findSeriesSequels: (seriesId, options) => ipcRenderer.invoke('find-series-sequels', seriesId, options),
   searchResolve: (seriesId, options) => ipcRenderer.invoke('search-resolve', seriesId, options),
@@ -248,8 +253,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   browseCategories: () => ipcRenderer.invoke('browse-categories'),
   browseList: (options) => ipcRenderer.invoke('browse-list', options),
+  prewarmNewDramas: () => ipcRenderer.invoke('new-dramas-prewarm'),
   getNewDramaRecommendations: (options) => ipcRenderer.invoke('new-dramas-recommend', options),
   getNewDramaCalendar: (options) => ipcRenderer.invoke('new-dramas-calendar', options),
+  onNewDramaCalendarUpdate: (cb) => {
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on('new-dramas-calendar-update', listener);
+    return () => ipcRenderer.removeListener('new-dramas-calendar-update', listener);
+  },
   getNewDramaReservations: (options) => ipcRenderer.invoke('new-dramas-reservations', options),
   playSeries: (payload) => ipcRenderer.invoke('play-series', payload),
   onNavigate: (cb) => {
@@ -318,6 +329,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getAccountFavorites: () => ipcRenderer.invoke('get-account-favorites'),
   getAccountFolderFavorites: (folderId, folderName) => ipcRenderer.invoke('get-account-folder-favorites', folderId, folderName),
   setAccountFavorite: (seriesId, favorite) => ipcRenderer.invoke('set-account-favorite', seriesId, favorite),
+  getAccountFollows: (options) => ipcRenderer.invoke('get-account-follows', options),
+  setAccountFollow: (seriesId, following) => ipcRenderer.invoke('set-account-follow', seriesId, following),
   moveAccountFavorite: (options) => ipcRenderer.invoke('move-account-favorite', options),
   createAccountFolder: (name) => ipcRenderer.invoke('create-account-folder', name),
   renameAccountFolder: (folderId, name) => ipcRenderer.invoke('rename-account-folder', folderId, name),
@@ -358,6 +371,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   cancelMerge: (id) => ipcRenderer.invoke('cancel-merge', id),
   getMergeTasks: () => ipcRenderer.invoke('get-merge-tasks'),
   deleteMergeTask: (id) => ipcRenderer.invoke('delete-merge-task', id),
+  clearMergeTasks: () => ipcRenderer.invoke('clear-merge-tasks'),
   onMergeProgress: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('merge-progress', listener);
@@ -445,6 +459,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pauseAll: () => ipcRenderer.invoke('pause-all'),
   resumeAll: () => ipcRenderer.invoke('resume-all'),
   getQueueStatus: () => ipcRenderer.invoke('get-queue-status'),
+  quitAppAfterDownloads: () => ipcRenderer.invoke('quit-app-after-downloads'),
 
   // 事件监听
   onDownloadProgress: (cb) => {

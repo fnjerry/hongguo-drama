@@ -1,7 +1,7 @@
 import { t, useLanguage } from './i18n';
 // 红果短剧：版本及发行状态见 package.json 和 docs/release-6.4.md。
-import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { Film, Download, Settings, Play, Home, Search, Clock, User, Moon, Sun, Sparkles, Activity, Calendar } from './components/icons';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
+import { Film, Download, Settings, Play, Home, Search, Clock, User, Moon, Sun, Sparkles, Activity, Calendar, Bell } from './components/icons';
 import HongguoDownload from './components/HongguoDownload';
 import DownloadManager from './components/DownloadManager';
 import SettingsPage from './components/Settings';
@@ -20,18 +20,46 @@ import DramaFeed from './components/DramaFeed';
 import ImmersiveFeed from './components/ImmersiveFeed';
 import AccountManagement from './components/AccountManagement';
 import * as sidebarModules from './sidebarModules.mjs';
+import * as moduleContext from './moduleContext';
+import * as downloadCompletionModel from './components/downloadCompletionModel.mjs';
+
+const POST_DOWNLOAD_COUNTDOWN_SECONDS = downloadCompletionModel.POST_DOWNLOAD_COUNTDOWN_SECONDS || 10;
+const normalizePostDownloadAction = (...args) => (typeof downloadCompletionModel.normalizePostDownloadAction === 'function' ? downloadCompletionModel.normalizePostDownloadAction(...args) : 'none');
+const extractActiveDownloadCount = (...args) => (typeof downloadCompletionModel.extractActiveDownloadCount === 'function' ? downloadCompletionModel.extractActiveDownloadCount(...args) : null);
+const extractRetryingDownloadCount = (...args) => (typeof downloadCompletionModel.extractRetryingDownloadCount === 'function' ? downloadCompletionModel.extractRetryingDownloadCount(...args) : 0);
+const countActiveFromTaskList = (...args) => (typeof downloadCompletionModel.countActiveFromTaskList === 'function' ? downloadCompletionModel.countActiveFromTaskList(...args) : 0);
+const countRetryingFromTaskList = (...args) => (typeof downloadCompletionModel.countRetryingFromTaskList === 'function' ? downloadCompletionModel.countRetryingFromTaskList(...args) : 0);
+const formatDownloadBadgeCount = (...args) => (typeof downloadCompletionModel.formatDownloadBadgeCount === 'function' ? downloadCompletionModel.formatDownloadBadgeCount(...args) : '');
+const createCompletionBatchState = () => (typeof downloadCompletionModel.createCompletionBatchState === 'function'
+  ? downloadCompletionModel.createCompletionBatchState()
+  : { batchActive: false, completedInBatch: 0, inFlightCount: 0, retryingCount: 0, lastEndedByStop: false });
+const reduceCompletionBatch = (...args) => (typeof downloadCompletionModel.reduceCompletionBatch === 'function'
+  ? downloadCompletionModel.reduceCompletionBatch(...args)
+  : { state: args[0] || createCompletionBatchState(), shouldTrigger: false, cancelCountdown: false });
+const playDownloadCompletionChime = (...args) => (typeof downloadCompletionModel.playDownloadCompletionChime === 'function'
+  ? downloadCompletionModel.playDownloadCompletionChime(...args)
+  : false);
 
 const SIDEBAR_VISIBILITY_EVENT = sidebarModules.SIDEBAR_VISIBILITY_EVENT || 'hongguo-sidebar-visibility-changed';
+const MODULES_CHANGED_EVENT = sidebarModules.MODULES_CHANGED_EVENT || 'hongguo-modules-changed';
 const readHiddenSidebarItems = (...args) => (typeof sidebarModules.readHiddenSidebarItems === 'function' ? sidebarModules.readHiddenSidebarItems(...args) : new Set());
+const writeHiddenSidebarItems = (...args) => (typeof sidebarModules.writeHiddenSidebarItems === 'function' ? sidebarModules.writeHiddenSidebarItems(...args) : new Set());
 const readPureWatchMode = (...args) => (typeof sidebarModules.readPureWatchMode === 'function' ? sidebarModules.readPureWatchMode(...args) : false);
 const writePureWatchMode = (...args) => (typeof sidebarModules.writePureWatchMode === 'function' ? sidebarModules.writePureWatchMode(...args) : false);
 const isPureWatchHiddenPage = (...args) => (typeof sidebarModules.isPureWatchHiddenPage === 'function' ? sidebarModules.isPureWatchHiddenPage(...args) : false);
-const getEffectiveHiddenSidebarItems = (hiddenIds, pure) => (
+const readDisabledModulesMirror = (...args) => (typeof sidebarModules.readDisabledModulesMirror === 'function' ? sidebarModules.readDisabledModulesMirror(...args) : []);
+const writeDisabledModulesMirror = (...args) => (typeof sidebarModules.writeDisabledModulesMirror === 'function' ? sidebarModules.writeDisabledModulesMirror(...args) : { disabledModules: [], preset: 'full' });
+const normalizeDisabledModules = (...args) => (typeof sidebarModules.normalizeDisabledModules === 'function' ? sidebarModules.normalizeDisabledModules(...args) : []);
+const resolvePresetFromDisabled = (...args) => (typeof sidebarModules.resolvePresetFromDisabled === 'function' ? sidebarModules.resolvePresetFromDisabled(...args) : 'full');
+const migrateLegacyToDisabledModules = (...args) => (typeof sidebarModules.migrateLegacyToDisabledModules === 'function' ? sidebarModules.migrateLegacyToDisabledModules(...args) : []);
+const isPageBlockedByModules = (...args) => (typeof sidebarModules.isPageBlockedByModules === 'function' ? sidebarModules.isPageBlockedByModules(...args) : false);
+const getEffectiveHiddenSidebarItems = (hiddenIds, pure, disabledMods) => (
   typeof sidebarModules.getEffectiveHiddenSidebarItems === 'function'
-    ? sidebarModules.getEffectiveHiddenSidebarItems(hiddenIds, pure)
+    ? sidebarModules.getEffectiveHiddenSidebarItems(hiddenIds, pure, disabledMods)
     : new Set(hiddenIds || [])
 );
 const resolveInitialPage = (...args) => (typeof sidebarModules.resolveInitialPage === 'function' ? sidebarModules.resolveInitialPage(...args) : 'browse');
+const setActiveModuleState = (...args) => (typeof moduleContext?.setActiveModuleState === 'function' ? moduleContext.setActiveModuleState(...args) : undefined);
 
 const MENU = [
   { id: 'browse', label: '发现短剧', icon: Home },
@@ -57,6 +85,7 @@ export default function App({ platformPages = {} }) {
   const { stealthMode, toggleStealth, stealthError } = useStealthWindow();
   const [wakeRegionFocus, setWakeRegionFocus] = useState(0);
   const [playbackSettingsFocus, setPlaybackSettingsFocus] = useState(0);
+  const [moduleCenterFocus, setModuleCenterFocus] = useState(0);
   const [wakeSettingsOpening, setWakeSettingsOpening] = useState(false);
   useLayoutEffect(() => initializeTheme(), []);
   const [layout, setLayout] = useState('landscape');
@@ -88,17 +117,199 @@ export default function App({ platformPages = {} }) {
     setIsDarkTheme(next === 'dark');
   };
   const [hiddenSidebarItems, setHiddenSidebarItems] = useState(() => readHiddenSidebarItems());
+  const [disabledModules, setDisabledModules] = useState(() => {
+    const initial = readDisabledModulesMirror();
+    setActiveModuleState(initial, resolvePresetFromDisabled(initial));
+    return initial;
+  });
   const [pureWatchMode, setPureWatchMode] = useState(() => readPureWatchMode());
-  const effectiveHiddenSidebarItems = getEffectiveHiddenSidebarItems(hiddenSidebarItems, pureWatchMode);
+  const disabledModulesRef = useRef(disabledModules);
+  disabledModulesRef.current = disabledModules;
+  const memo = (fn, deps) => (typeof useMemo === 'function' ? useMemo(fn, deps) : fn());
+  const effectiveHiddenSidebarItems = memo(
+    () => getEffectiveHiddenSidebarItems(hiddenSidebarItems, pureWatchMode, disabledModules),
+    [hiddenSidebarItems, pureWatchMode, disabledModules],
+  );
+  const disabledSet = memo(() => new Set(disabledModules), [disabledModules]);
+  const stealthDeskEnabled = !disabledSet.has('stealth_desk');
+  const playbackEnhanceEnabled = !disabledSet.has('playback_enhance');
+  const updatesAnnouncementsEnabled = !disabledSet.has('updates_announcements');
+  const downloadSuiteEnabled = !disabledSet.has('download_suite');
+  const [activeDownloadCount, setActiveDownloadCount] = useState(0);
+  const [postDownloadAction, setPostDownloadActionState] = useState('none');
+  const postDownloadActionRef = useRef('none');
+  postDownloadActionRef.current = postDownloadAction;
+  const [postDownloadCountdown, setPostDownloadCountdown] = useState(null); // number | null
+  const [postDownloadNotice, setPostDownloadNotice] = useState('');
+  const completionBatchRef = useRef(createCompletionBatchState());
+  const setPostDownloadAction = useCallback((next) => {
+    const normalized = normalizePostDownloadAction(next);
+    postDownloadActionRef.current = normalized;
+    setPostDownloadActionState(normalized);
+    if (normalized === 'none' || normalized === 'chime') {
+      setPostDownloadCountdown(null);
+    }
+  }, []);
+  const triggerPostDownloadAction = useCallback(() => {
+    const action = postDownloadActionRef.current;
+    if (action === 'chime' || action === 'chime_quit') {
+      playDownloadCompletionChime();
+    }
+    if (action === 'quit' || action === 'chime_quit') {
+      setPostDownloadNotice('');
+      setPostDownloadCountdown(POST_DOWNLOAD_COUNTDOWN_SECONDS);
+    } else if (action === 'chime') {
+      setPostDownloadNotice('本批次下载已全部完成。');
+    }
+  }, []);
+  const cancelPostDownloadCountdown = useCallback(() => {
+    setPostDownloadCountdown(null);
+    setPostDownloadNotice('已取消自动关闭程序。');
+  }, []);
+  const executePostDownloadQuit = useCallback(async () => {
+    setPostDownloadCountdown(null);
+    try {
+      const res = await window.electronAPI?.quitAppAfterDownloads?.();
+      if (res && res.success === false) {
+        setPostDownloadNotice(res.error || '当前仍有下载、自动重试或合并任务在进行，已取消自动关闭');
+      }
+    } catch (error) {
+      setPostDownloadNotice(error?.message || '无法自动关闭程序，请手动退出');
+    }
+  }, []);
+  useEffect(() => {
+    if (!downloadSuiteEnabled) {
+      setActiveDownloadCount(0);
+      setPostDownloadCountdown(null);
+      completionBatchRef.current = createCompletionBatchState();
+      return undefined;
+    }
+    let cancelled = false;
+    let syncTimer = null;
+    const applyCount = (count, extra = {}) => {
+      if (cancelled) return;
+      const normalized = Math.max(0, Math.floor(Number(count) || 0));
+      const retryingCount = Math.max(0, Math.floor(Number(extra.retryingCount) || 0));
+      setActiveDownloadCount(normalized);
+      const step = reduceCompletionBatch(completionBatchRef.current, {
+        type: 'sync',
+        inFlightCount: normalized,
+        retryingCount,
+        manualPause: Boolean(extra.manualPause),
+      });
+      completionBatchRef.current = step.state;
+      if (step.cancelCountdown) setPostDownloadCountdown(null);
+      if (step.shouldTrigger) triggerPostDownloadAction();
+    };
+    const fetchActiveCount = async (extra = {}) => {
+      try {
+        const q = await window.electronAPI?.getQueueStatus?.();
+        const fromQueue = extractActiveDownloadCount(q);
+        if (fromQueue !== null) {
+          applyCount(fromQueue, { ...extra, retryingCount: extractRetryingDownloadCount(q) });
+          return;
+        }
+        const list = await window.electronAPI?.getDownloadTasks?.({ verifyFiles: false });
+        if (Array.isArray(list)) {
+          applyCount(countActiveFromTaskList(list), { ...extra, retryingCount: countRetryingFromTaskList(list) });
+        }
+      } catch {}
+    };
+    const scheduleSync = (extra = {}) => {
+      if (syncTimer) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        void fetchActiveCount(extra);
+      }, 120);
+    };
+    void fetchActiveCount();
+    const cleanups = [
+      window.electronAPI?.onDownloadQueueChanged?.((payload) => {
+        const direct = extractActiveDownloadCount(payload);
+        if (direct !== null) {
+          if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+          applyCount(direct, {
+            manualPause: Boolean(payload?.manualPause),
+            retryingCount: extractRetryingDownloadCount(payload),
+          });
+        } else {
+          scheduleSync({ manualPause: Boolean(payload?.manualPause) });
+        }
+      }),
+      window.electronAPI?.onDownloadTaskAdded?.(() => {
+        setPostDownloadCountdown(null);
+        scheduleSync();
+      }),
+      window.electronAPI?.onDownloadCompleted?.(() => {
+        const step = reduceCompletionBatch(completionBatchRef.current, { type: 'completed' });
+        completionBatchRef.current = step.state;
+        scheduleSync();
+      }),
+      window.electronAPI?.onDownloadStopped?.(() => {
+        const step = reduceCompletionBatch(completionBatchRef.current, { type: 'stopped' });
+        completionBatchRef.current = step.state;
+        scheduleSync();
+      }),
+      window.electronAPI?.onDownloadFailed?.((payload) => {
+        const step = reduceCompletionBatch(completionBatchRef.current, {
+          type: 'failed',
+          willRetry: Boolean(payload?.retryAt),
+        });
+        completionBatchRef.current = step.state;
+        if (step.cancelCountdown) setPostDownloadCountdown(null);
+        scheduleSync();
+      }),
+    ].filter(Boolean);
+    return () => {
+      cancelled = true;
+      if (syncTimer) clearTimeout(syncTimer);
+      cleanups.forEach(off => off());
+    };
+  }, [downloadSuiteEnabled, triggerPostDownloadAction]);
+  useEffect(() => {
+    if (postDownloadCountdown === null) return undefined;
+    if (postDownloadCountdown <= 0) {
+      void executePostDownloadQuit();
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setPostDownloadCountdown(prev => (typeof prev === 'number' ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [postDownloadCountdown, executePostDownloadQuit]);
+  useEffect(() => {
+    if (!postDownloadNotice) return undefined;
+    const timer = setTimeout(() => setPostDownloadNotice(''), 5000);
+    return () => clearTimeout(timer);
+  }, [postDownloadNotice]);
+  const downloadBadgeText = downloadSuiteEnabled ? formatDownloadBadgeCount(activeDownloadCount) : '';
+  const legacyMigratedRef = useRef(false);
+  useEffect(() => {
+    setActiveModuleState(disabledModules, resolvePresetFromDisabled(disabledModules));
+  }, [disabledModules]);
   useEffect(() => {
     const syncHidden = () => {
       setHiddenSidebarItems(readHiddenSidebarItems());
+      const nextDisabled = readDisabledModulesMirror();
+      setDisabledModules(nextDisabled);
       setPureWatchMode(readPureWatchMode());
     };
+    const onModulesChanged = (event) => {
+      const detail = event?.detail;
+      if (detail && Array.isArray(detail.disabledModules)) {
+        const norm = normalizeDisabledModules(detail.disabledModules);
+        setDisabledModules(norm);
+        setActiveModuleState(norm, detail.preset || resolvePresetFromDisabled(norm));
+      } else {
+        syncHidden();
+      }
+    };
     window.addEventListener?.(SIDEBAR_VISIBILITY_EVENT, syncHidden);
+    window.addEventListener?.(MODULES_CHANGED_EVENT, onModulesChanged);
     window.addEventListener?.('storage', syncHidden);
     return () => {
       window.removeEventListener?.(SIDEBAR_VISIBILITY_EVENT, syncHidden);
+      window.removeEventListener?.(MODULES_CHANGED_EVENT, onModulesChanged);
       window.removeEventListener?.('storage', syncHidden);
     };
   }, []);
@@ -107,11 +318,11 @@ export default function App({ platformPages = {} }) {
     catch { return false; }
   });
   useEffect(() => {
-    if (hiddenSidebarItems.has('collapse') && sidebarCollapsed) {
+    if (effectiveHiddenSidebarItems.has('collapse') && sidebarCollapsed) {
       setSidebarCollapsed(false);
       try { window.localStorage.setItem('hongguo:sidebar-collapsed:v1', '0'); } catch {}
     }
-  }, [hiddenSidebarItems, sidebarCollapsed]);
+  }, [effectiveHiddenSidebarItems, sidebarCollapsed]);
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed(prev => {
       const next = !prev;
@@ -121,14 +332,14 @@ export default function App({ platformPages = {} }) {
   };
   const [lightsButtonSettled, setLightsButtonSettled] = useState(false);
   const layoutLock = useRef(false);
-  const [page, setPage] = useState(() => resolveInitialPage(getEffectiveHiddenSidebarItems(readHiddenSidebarItems(), readPureWatchMode())));
+  const [page, setPage] = useState(() => resolveInitialPage(getEffectiveHiddenSidebarItems(readHiddenSidebarItems(), readPureWatchMode(), readDisabledModulesMirror())));
   const [immersiveStage, setImmersiveStage] = useState(false);
   const [playerWindowFill, setPlayerWindowFill] = useState(false);
   const pageRef = useRef(page);
   const calendarRequest = useRef(0);
   const calendarOpeningRef = useRef(false);
   const [calendarOpening, setCalendarOpening] = useState('');
-  const [visited, setVisited] = useState(() => [resolveInitialPage(getEffectiveHiddenSidebarItems(readHiddenSidebarItems(), readPureWatchMode()))]);
+  const [visited, setVisited] = useState(() => [resolveInitialPage(getEffectiveHiddenSidebarItems(readHiddenSidebarItems(), readPureWatchMode(), readDisabledModulesMirror()))]);
   const [storageError, setStorageError] = useState('');
   const [storageErrorRetryable, setStorageErrorRetryable] = useState(false);
   const [storageRetrying, setStorageRetrying] = useState(false);
@@ -160,10 +371,38 @@ export default function App({ platformPages = {} }) {
     window.electronAPI.getSettings?.().then((settings) => {
       if (settings) {
         setLightsOffEnabled(!mobile && settings.lights_off_mode === true);
+        const pure = settings.pure_watch_mode === true;
         if (Object.hasOwn(settings, 'pure_watch_mode')) {
-          const pure = settings.pure_watch_mode === true;
           writePureWatchMode(pure);
           setPureWatchMode(pure);
+        }
+        if (Array.isArray(settings.disabled_modules)) {
+          let nextDisabled = normalizeDisabledModules(settings.disabled_modules);
+          let nextPreset = settings.module_preset || resolvePresetFromDisabled(nextDisabled);
+          // 一次性平滑迁移：老用户若已有 localStorage 侧边栏隐藏项或 pure_watch_mode，且新字段为空，则自动写入 data.json 真源
+          if (!legacyMigratedRef.current && nextDisabled.length === 0 && nextPreset === 'full') {
+            legacyMigratedRef.current = true;
+            const legacyHidden = readHiddenSidebarItems();
+            if (legacyHidden.size > 0 || pure) {
+              const migrated = migrateLegacyToDisabledModules({ legacyHiddenSidebar: legacyHidden, pureWatchMode: pure });
+              if (migrated.length > 0) {
+                nextDisabled = migrated;
+                nextPreset = resolvePresetFromDisabled(migrated);
+                writeHiddenSidebarItems([]);
+                writePureWatchMode(false);
+                setHiddenSidebarItems(new Set());
+                setPureWatchMode(false);
+                window.electronAPI.saveSettings?.({
+                  disabled_modules: nextDisabled,
+                  module_preset: nextPreset,
+                  pure_watch_mode: false,
+                }).catch(() => {});
+              }
+            }
+          }
+          writeDisabledModulesMirror(nextDisabled, nextPreset);
+          setDisabledModules(nextDisabled);
+          setActiveModuleState(nextDisabled, nextPreset);
         }
       }
     }).catch(() => {});
@@ -193,17 +432,28 @@ export default function App({ platformPages = {} }) {
         writePureWatchMode(pure);
         setPureWatchMode(pure);
       }
+      if (Array.isArray(s.disabled_modules)) {
+        const nextDisabled = normalizeDisabledModules(s.disabled_modules);
+        const nextPreset = s.module_preset || resolvePresetFromDisabled(nextDisabled);
+        writeDisabledModulesMirror(nextDisabled, nextPreset);
+        setDisabledModules(nextDisabled);
+        setActiveModuleState(nextDisabled, nextPreset);
+      }
     };
     window.addEventListener('hongguo-playback-settings', sync);
     return () => window.removeEventListener?.('hongguo-playback-settings', sync);
   }, [mobile]);
 
   useEffect(() => {
-    if (pureWatchMode && isPureWatchHiddenPage(page)) {
-      const fallback = resolveInitialPage(getEffectiveHiddenSidebarItems(hiddenSidebarItems, true));
+    setVisited(prev => {
+      const filtered = prev.filter(id => !isPageBlockedByModules(id, disabledModules, pureWatchMode));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+    if (isPageBlockedByModules(page, disabledModules, pureWatchMode)) {
+      const fallback = resolveInitialPage(getEffectiveHiddenSidebarItems(hiddenSidebarItems, pureWatchMode, disabledModules));
       navigate(fallback);
     }
-  }, [pureWatchMode, page, hiddenSidebarItems]);
+  }, [pureWatchMode, page, hiddenSidebarItems, disabledModules]);
 
   useEffect(() => {
     if (page !== 'player' || !lightsOffEnabled || stealthMode) setLightsDimmed(false);
@@ -267,8 +517,8 @@ export default function App({ platformPages = {} }) {
   }, []);
 
   const navigate = (nextPage) => {
-    if (pureWatchMode && isPureWatchHiddenPage(nextPage)) {
-      nextPage = resolveInitialPage(getEffectiveHiddenSidebarItems(hiddenSidebarItems, true));
+    if (isPageBlockedByModules(nextPage, disabledModulesRef.current, pureWatchMode)) {
+      nextPage = resolveInitialPage(getEffectiveHiddenSidebarItems(hiddenSidebarItems, pureWatchMode, disabledModulesRef.current));
     }
     setMoreOpen(false);
     if (mobile && nextPage !== pageRef.current) {
@@ -347,12 +597,18 @@ export default function App({ platformPages = {} }) {
           }
         }} />;
       case 'manager':
-        return <DownloadManager active={page === id} onNavigate={navigate} />;
+        return <DownloadManager
+          active={page === id}
+          onNavigate={navigate}
+          postDownloadAction={postDownloadAction}
+          onPostDownloadActionChange={setPostDownloadAction}
+          onPreviewCompletionChime={() => playDownloadCompletionChime()}
+        />;
       case 'diagnostics':
         return <DiagnosticsSettings standalone />;
       case 'settings':
         if (platformPages.settings) return React.createElement(platformPages.settings, { active: page === id, appInfo });
-        return <SettingsPage active={page === id} preview={appInfo?.preview} appInfo={appInfo} wakeRegionFocus={wakeRegionFocus} playbackSettingsFocus={playbackSettingsFocus} />;
+        return <SettingsPage active={page === id} preview={appInfo?.preview} appInfo={appInfo} wakeRegionFocus={wakeRegionFocus} playbackSettingsFocus={playbackSettingsFocus} moduleCenterFocus={moduleCenterFocus} />;
       case 'download':
       default:
         return <HongguoDownload active={page === id} onNavigate={navigate} />;
@@ -403,15 +659,22 @@ export default function App({ platformPages = {} }) {
           {MENU.filter((item) => item.id !== 'settings').map((item) => {
             if (effectiveHiddenSidebarItems.has(item.id)) return null;
             const Icon = item.icon;
+            const badgeText = item.id === 'manager' ? downloadBadgeText : '';
+            const accessibleLabel = badgeText ? t('{0}（{1} 项进行中）', [t(item.label), badgeText]) : t(item.label);
             return (
               <button key={item.id} className={`sidebar-item ${page === item.id ? 'active' : ''}`}
-                title={t(item.label)} aria-label={t(item.label)}
+                title={accessibleLabel} aria-label={accessibleLabel}
                 aria-current={page === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}>
-                <Icon size={19} /><span>{t(item.label)}</span>
+                <span className="sidebar-item-icon">
+                  <Icon size={19} />
+                  {badgeText && <i className="sidebar-icon-badge" aria-hidden="true">{badgeText}</i>}
+                </span>
+                <span className="sidebar-item-label">{t(item.label)}</span>
+                {badgeText && <span className="sidebar-badge" aria-hidden="true">{badgeText}</span>}
               </button>
             );
           })}
-          {!mobile && !hiddenSidebarItems.has('collapse') && (
+          {!mobile && !effectiveHiddenSidebarItems.has('collapse') && (
             <button
               type="button"
               className="sidebar-item sidebar-collapse-toggle"
@@ -430,27 +693,27 @@ export default function App({ platformPages = {} }) {
           )}
         </nav>
         <div className="sidebar-footer">
-          {!hiddenSidebarItems.has('playback-settings') && (
+          {!effectiveHiddenSidebarItems.has('playback-settings') && (
             <button
               type="button"
               className="sidebar-item"
-              title={t('播放设置')}
-              aria-label={t('跳转播放与缓存设置')}
+              title={t('模块中心')}
+              aria-label={t('跳转功能模块中心')}
               onClick={() => {
                 navigate('settings');
-                setPlaybackSettingsFocus(n => n + 1);
+                setModuleCenterFocus(n => n + 1);
               }}
             >
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <line x1="4" y1="8" x2="20" y2="8" />
-                <circle cx="9" cy="8" r="2.5" fill="var(--bg-sidebar, var(--bg-card))" />
-                <line x1="4" y1="16" x2="20" y2="16" />
-                <circle cx="15" cy="16" r="2.5" fill="var(--bg-sidebar, var(--bg-card))" />
+                <rect x="3" y="3" width="7.5" height="7.5" rx="1.75" />
+                <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.75" />
+                <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.75" />
+                <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.75" />
               </svg>
-              <span>{t('播放设置')}</span>
+              <span>{t('模块中心')}</span>
             </button>
           )}
-          {!hiddenSidebarItems.has('theme') && (
+          {!effectiveHiddenSidebarItems.has('theme') && (
             <button
               type="button"
               className="sidebar-item"
@@ -462,7 +725,7 @@ export default function App({ platformPages = {} }) {
               <span>{t("视觉风格")}</span>
             </button>
           )}
-          {!mobile && !appInfo?.preview && !hiddenSidebarItems.has('update') && (
+          {!mobile && !appInfo?.preview && updatesAnnouncementsEnabled && !effectiveHiddenSidebarItems.has('update') && (
             <button
               type="button"
               className={`sidebar-item sidebar-item-update ${updateSummary.hasUpdate ? 'sidebar-item-update-ready' : ''}`}
@@ -506,7 +769,7 @@ export default function App({ platformPages = {} }) {
             aria-current={page === 'settings' ? 'page' : undefined} onClick={() => navigate('settings')}>
             <Settings size={19} /><span>{t("软件设置")}</span>
           </button>
-          <div className="footer-note"><span className="footer-brand">{t(appInfo?.preview ? '功能预览' : '红果短剧')}</span><span>{t(appInfo?.version ? `v${appInfo.version.replace(/^(\d+\.\d+)\.0$/, '$1')}` : '')}</span></div>
+          <div className="footer-note"><span className="footer-brand">{t(appInfo?.preview ? '功能预览' : '红果短剧')}</span><span>{t(appInfo?.version ? `v${appInfo.version}` : '')}</span></div>
         </div>
       </aside>
       <div className="main-wrapper">
@@ -515,7 +778,7 @@ export default function App({ platformPages = {} }) {
           {page === 'player' && layout === 'portrait' && <PageMenu items={MENU.filter((item) => item.id === 'settings' || !effectiveHiddenSidebarItems.has(item.id))} page={page} onNavigate={navigate} />}
           <div className="toolbar-actions">
             <span className="toolbar-caption">{t(appInfo?.preview ? '功能预览' : '红果短剧')}</span>
-            {!mobile && (page === 'player' || page === 'immersive') && <button className="btn btn-outline btn-sm" onClick={() => { setEpisodesOpen(false); toggleStealth(true); }} title={t("小窗置顶播放并在支持的系统上跨虚拟桌面可见；鼠标移开时暂停隐藏，移回继续；Esc 退出")}>{t("小窗模式")}</button>}
+            {!mobile && stealthDeskEnabled && (page === 'player' || page === 'immersive') && <button className="btn btn-outline btn-sm" onClick={() => { setEpisodesOpen(false); toggleStealth(true); }} title={t("小窗置顶播放并在支持的系统上跨虚拟桌面可见；鼠标移开时暂停隐藏，移回继续；Esc 退出")}>{t("小窗模式")}</button>}
             {!mobile && page === 'player' && layout === 'portrait' && <button className="btn btn-outline btn-sm portrait-episodes-toggle" aria-expanded={episodesOpen}
               aria-controls="player-episode-panel" onClick={() => setEpisodesOpen(open => !open)}>{t(episodesOpen ? '收起选集' : '选集')}</button>}
             {page === 'player' && <button className="btn btn-outline btn-sm player-actions-toggle" aria-pressed={actionsHidden || borderless && layout === 'portrait'}
@@ -525,7 +788,7 @@ export default function App({ platformPages = {} }) {
               }}>{t(actionsHidden || borderless && layout === 'portrait' ? '显示按钮' : '隐藏按钮')}</button>}
             {page === 'player' && layout === 'portrait' && <button className="btn btn-outline btn-sm borderless-toggle" aria-pressed={borderless}
               onClick={() => setBorderless(value => !value)}>{t(borderless ? '恢复边框' : '去掉边框')}</button>}
-            {!mobile && page === 'player' && lightsOffEnabled && <button type="button" className={`btn btn-outline btn-sm lights-toggle ${lightsDimmed ? 'lights-toggle-on' : ''} ${lightsDimmed && lightsButtonSettled ? 'lights-toggle-settled' : ''}`}
+            {!mobile && page === 'player' && playbackEnhanceEnabled && lightsOffEnabled && <button type="button" className={`btn btn-outline btn-sm lights-toggle ${lightsDimmed ? 'lights-toggle-on' : ''} ${lightsDimmed && lightsButtonSettled ? 'lights-toggle-settled' : ''}`}
               aria-pressed={lightsDimmed} aria-label={t(lightsDimmed ? '开灯' : '关灯')}
               title={t(lightsDimmed ? '开灯（恢复周围亮度，也可按 Esc）' : '关灯：压暗周边界面，聚焦画面')}
               onClick={() => toggleLightsDimmed(!lightsDimmed)}>
@@ -553,12 +816,19 @@ export default function App({ platformPages = {} }) {
         <nav className="compact-navigation" aria-label={t("竖屏导航")}>
           {MENU.filter((item) => item.id === 'settings' || !effectiveHiddenSidebarItems.has(item.id)).map((item) => {
             const Icon = item.icon;
+            const badgeText = item.id === 'manager' ? downloadBadgeText : '';
             return <button key={item.id} aria-current={page === item.id ? 'page' : undefined}
-              onClick={() => navigate(item.id)} title={t(item.label)}><Icon size={18} /><span>{t(item.label)}</span></button>;
+              onClick={() => navigate(item.id)} title={badgeText ? t('{0}（{1} 项进行中）', [t(item.label), badgeText]) : t(item.label)}>
+              <span className="compact-nav-icon">
+                <Icon size={18} />
+                {badgeText && <i className="sidebar-icon-badge" aria-hidden="true">{badgeText}</i>}
+              </span>
+              <span>{t(item.label)}</span>
+            </button>;
           })}
         </nav>
-        {!mobile && !appInfo?.preview && <AppUpdateNotice currentVersion={appInfo?.version} onStatusChange={setUpdateSummary} />}
-        {!mobile && !appInfo?.preview && <AnnouncementNotice />}
+        {!mobile && !appInfo?.preview && updatesAnnouncementsEnabled && <AppUpdateNotice currentVersion={appInfo?.version} onStatusChange={setUpdateSummary} />}
+        {!mobile && !appInfo?.preview && updatesAnnouncementsEnabled && <AnnouncementNotice />}
         {stealthMode && <div className="stealth-toolbar"><span>{t("移开暂停隐藏 · 移回继续")}</span><div className="stealth-toolbar-actions">
           <button className="btn btn-outline btn-sm" disabled={wakeSettingsOpening} onClick={async () => {
             if (wakeSettingsOpening) return;
@@ -574,6 +844,24 @@ export default function App({ platformPages = {} }) {
           <button className="btn btn-outline btn-sm" disabled={wakeSettingsOpening} onClick={() => toggleStealth(false)}>{t("退出小窗")}</button>
         </div></div>}
         {stealthError && <div className="app-storage-error" role="alert">{t(stealthError)}</div>}
+        {postDownloadCountdown !== null && (
+          <div className="app-post-download-banner" role="alertdialog" aria-live="assertive" aria-label={t('下载完成自动关闭倒计时')}>
+            <span className="app-post-download-copy">
+              <Bell size={16} />
+              <span>{t('本批次下载已全部完成，程序将在 {0} 秒后自动关闭', [postDownloadCountdown])}</span>
+            </span>
+            <div className="app-post-download-actions">
+              <button type="button" className="btn btn-primary btn-sm" onClick={cancelPostDownloadCountdown}>{t('立即取消')}</button>
+              <button type="button" className="btn btn-outline btn-sm" onClick={() => void executePostDownloadQuit()}>{t('立即关闭')}</button>
+            </div>
+          </div>
+        )}
+        {postDownloadNotice && postDownloadCountdown === null && (
+          <div className="app-post-download-notice" role="status">
+            <span>{t(postDownloadNotice)}</span>
+            <button type="button" className="btn btn-outline btn-sm" onClick={() => setPostDownloadNotice('')}>{t('关闭提示')}</button>
+          </div>
+        )}
         {storageError && <div className="app-storage-error" role="alert"><span>{t(storageError)}</span><div className="app-storage-error-actions">{storageErrorRetryable && <button className="btn btn-primary btn-sm" disabled={storageRetrying} onClick={handleRetrySaveStore}>{t(storageRetrying ? "正在重试..." : "重试保存")}</button>}<button className="btn btn-outline btn-sm" onClick={() => { setStorageError(''); setStorageErrorRetryable(false); }}>{t("关闭提示")}</button></div></div>}
         {visited.map((id) => <main className="main-content" data-page={id} hidden={page !== id} key={id}>{renderPage(id)}</main>)}
         {mobile && <nav className="mobile-navigation" aria-label={t("手机主导航")}>
@@ -586,7 +874,9 @@ export default function App({ platformPages = {} }) {
         {mobile && moreOpen && <div className="mobile-more-mask" onClick={() => setMoreOpen(false)}><section className="mobile-more" role="dialog" aria-modal="true" aria-label={t("更多功能")} onClick={event => event.stopPropagation()}>
           <h2>{t("更多功能")}</h2>
           {MENU.filter(item => !['browse','download','player','history'].includes(item.id) && (item.id === 'settings' || !effectiveHiddenSidebarItems.has(item.id))).map(item => {
-            const Icon = item.icon; return <button key={item.id} onClick={() => navigate(item.id)}><Icon size={21} /><span>{t(item.label)}</span></button>;
+            const Icon = item.icon;
+            const badgeText = item.id === 'manager' ? downloadBadgeText : '';
+            return <button key={item.id} onClick={() => navigate(item.id)}><Icon size={21} /><span>{t(item.label)}</span>{badgeText && <span className="sidebar-badge" aria-hidden="true">{badgeText}</span>}</button>;
           })}
           <button className="btn btn-outline" onClick={() => setMoreOpen(false)}>{t("关闭")}</button>
         </section></div>}

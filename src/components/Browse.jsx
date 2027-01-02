@@ -1,4 +1,5 @@
-import { t, translateMetric, useLanguage } from '../i18n';
+import { t, tc as rawTc, translateMetric, useLanguage } from '../i18n';
+const tc = v => (typeof rawTc === 'function' ? rawTc(v) : v);
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import useDialogKeyboard from './useDialogKeyboard';
 import './Browse.css';
@@ -8,8 +9,9 @@ import { Film, RefreshCw, ExternalLink, Download, Play, Check, X, Search } from 
 import { isSubmitKey, parseEpisodeRange } from './episodeRange';
 import { rememberCatalogTitles } from '../searchHistory';
 import { applyTasteFilter } from './tasteFilter.mjs';
-import { chooseBalancedBrowseColumns, computeNaturalBrowseColumns, posterScaleForSize } from './browseGridColumns.mjs';
 import SeriesQuickActions from './SeriesQuickActions';
+import * as moduleCtx from '../moduleContext';
+const useModuleEnabled = id => (typeof moduleCtx?.useModuleEnabled === 'function' ? moduleCtx.useModuleEnabled(id) : true);
 import {
   formatRatingText,
   formatRatingCountText,
@@ -87,6 +89,8 @@ function writePersistedPage(key, page) {
  */
 function Browse({ onNavigate, active = true }) {
   useLanguage();
+  const searchResolveEnabled = useModuleEnabled('search_resolve');
+  const downloadSuiteEnabled = useModuleEnabled('download_suite');
   const mobile = window.electronAPI.platform === 'android';
   const FilterContainer = mobile ? 'details' : 'div';
   const [selectingDownloads, setSelectingDownloads] = useState(false);
@@ -132,8 +136,6 @@ function Browse({ onNavigate, active = true }) {
   const viewRef = useRef({ source: '', category: '', channel: '', genre: '', page: 0 });
   const resultsRef = useRef(results);
   const listTimer = useRef(null);
-  const gridRef = useRef(null);
-  const [naturalCols, setNaturalCols] = useState(0);
   const toastTimer = useRef(null);
   resultsRef.current = results;
 
@@ -662,33 +664,6 @@ function Browse({ onNavigate, active = true }) {
     return out.sort((a, b) => a - b);
   }, [totalPages, displayedPage]);
 
-  useEffect(() => {
-    if (mobile || !active || typeof window === 'undefined') return undefined;
-    const node = gridRef.current;
-    if (!node) return undefined;
-    const measure = () => {
-      const width = node.clientWidth || node.getBoundingClientRect?.().width || 0;
-      const gap = width && window.innerWidth <= 960 ? 16 : 20;
-      const scale = posterScaleForSize(document.documentElement?.getAttribute?.('data-poster-size'));
-      setNaturalCols(computeNaturalBrowseColumns(width, window.innerWidth, scale, gap));
-    };
-    measure();
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
-    ro?.observe(node);
-    const mo = typeof MutationObserver === 'function' && document.documentElement
-      ? new MutationObserver(measure)
-      : null;
-    mo?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-poster-size'] });
-    window.addEventListener?.('resize', measure);
-    return () => {
-      ro?.disconnect();
-      mo?.disconnect();
-      window.removeEventListener?.('resize', measure);
-    };
-  }, [active, mobile, loading, visibleResults.length]);
-
-  const balancedCols = mobile ? null : chooseBalancedBrowseColumns(naturalCols, visibleResults.length);
-
   return (
     <div className="browse-container">
       <div className="browse-header">
@@ -698,7 +673,7 @@ function Browse({ onNavigate, active = true }) {
         <div className="browse-header-right">
           {(!mobile || mediaSources.length > 1) && <label className="source-control">{t("来源")}<select className="input-field" aria-label={t("短剧来源")} value={source} onChange={(e) => switchSource(e.target.value)}>{mediaSources.map(({ id, label }) => <option key={id} value={id}>{id.startsWith('custom:') ? label : t(label)}</option>)}</select></label>}
           {source === 'hongguo' && <label className="source-control">{t(mobile ? '' : '目录线路')}<select className="input-field" aria-label={t("红果目录线路")} value={catalogChannel} onChange={(e) => switchCatalogChannel(e.target.value)}><option value="app">{t(mobile ? 'App目录' : 'App（快速 · 部分片单）')}</option><option value="web">{t(mobile ? '官网目录' : '官网（完整目录）')}</option></select></label>}
-          {!mobile && <button className="btn btn-primary" onClick={() => onNavigate('download')}><Search size={15} />{t("搜索短剧")}</button>}
+          {!mobile && searchResolveEnabled && <button className="btn btn-primary" onClick={() => onNavigate('download')}><Search size={15} />{t("搜索短剧")}</button>}
           <button className="btn btn-outline" disabled={loading || sourcesLoading || meta.cursorExpired || page !== displayedPage || !hasNextBatch} onClick={() => gotoPage(displayedPage + 1)}><RefreshCw size={15} />{t("换一批")}</button>
           <button className="btn btn-outline" aria-label={t("刷新片单")} disabled={loading || sourcesLoading} onClick={refreshList}><RefreshCw size={15} />{t(!mobile && '刷新片单')}</button>
           {meta.total > 0 && <span className="browse-stat">{t("共 ")}{t(meta.total)}{t(" 部")}</span>}
@@ -807,11 +782,7 @@ function Browse({ onNavigate, active = true }) {
       {loading && results.length === 0 ? (
         <div className="browse-loading-state" role="status"><div className="browse-loading"><RefreshCw size={18} className="spin" /><span>{t("正在加载")}{t(categories.find((item) => item.slug === category)?.label || '短剧')}…</span><button className="btn btn-outline btn-sm" onClick={cancelList}>{t("取消加载")}</button></div><div className="poster-skeletons" aria-hidden="true">{t(Array.from({ length: 5 }, (_, i) => <div className="poster-skeleton" key={i}><div /><span /><span /></div>))}</div></div>
       ) : (
-        <div
-          className="browse-grid"
-          ref={gridRef}
-          style={balancedCols ? { gridTemplateColumns: `repeat(${balancedCols}, minmax(0, 1fr))` } : undefined}
-        >
+        <div className="browse-grid">
           {visibleResults.map((item) => {
             const dl = downloadedMap[String(item.series_id)];
             const heatText = formatHeatText(item);
@@ -853,7 +824,7 @@ function Browse({ onNavigate, active = true }) {
                     </span>
                   </div>
                 </div>
-                <div className="browse-card-title">{item.series_title}</div>
+                <div className="browse-card-title">{tc(item.series_title)}</div>
                 {item.completion_status === 'completed' && <div className="browse-completion-label">{t("已完结")}</div>}
                 {item.completion_status === 'ongoing' && <div className="browse-completion-label">{t("更新中")}</div>}
                 {(ratingText || favText || showPlayInMeta) && (
@@ -929,7 +900,7 @@ function Browse({ onNavigate, active = true }) {
             <div className="browse-drawer-head">
               <div className="browse-drawer-title">
                 <Film size={18} />
-                <span>{detail ? `《${detail.series_title}》` : t("加载中…")}</span>
+                <span>{detail ? `《${tc(detail.series_title)}》` : t("加载中…")}</span>
               </div>
               <button className="icon-btn" onClick={closeDetail} title={t("关闭")}>
                 <X size={16} />
@@ -981,7 +952,7 @@ function Browse({ onNavigate, active = true }) {
                         onFeedback={(text, type) => showToast(text, type)}
                       />
                       {!mobile && detail.description && (
-                        <p className="browse-drawer-desc">{detail.description}</p>
+                        <p className="browse-drawer-desc">{tc(detail.description)}</p>
                       )}
                       {detail.web_accessible_episodes != null && detail.web_accessible_episodes < detail.total && (
                         <div className="browse-drawer-sub">{t("网页源提供前 ")}{t(detail.web_accessible_episodes)}{t(" 集，后续集数自动尝试 App 片源。")}</div>
@@ -1016,7 +987,7 @@ function Browse({ onNavigate, active = true }) {
                     </div>
                   </div>
 
-                  {mobile && detail.description && <details className="mobile-drama-description"><summary>{t("剧情简介")}</summary><p>{detail.description}</p></details>}
+                  {mobile && detail.description && <details className="mobile-drama-description"><summary>{t("剧情简介")}</summary><p>{tc(detail.description)}</p></details>}
                   {mobile && <p className="browse-drawer-sub">{t(selectingDownloads ? '点选需要下载的集数' : '点选集数直接播放，已下载视频优先从本机播放')}</p>}
 
                   <div className="browse-eps">
@@ -1043,14 +1014,16 @@ function Browse({ onNavigate, active = true }) {
                     {t(mobile && selectingDownloads ? '返回播放' : '立即播放')}
                   </button>
                   <div className="browse-foot-right">
-                    <button
-                      className={`btn ${mobile && !selectingDownloads ? 'btn-outline' : 'btn-primary'}`}
-                      disabled={submitting || (!mobile || selectingDownloads) && selectedIdx.size === 0}
-                      onClick={mobile && !selectingDownloads ? () => { setSelectedIdx(new Set()); setSelectingDownloads(true); } : downloadSelected}
-                    >
-                      <Download size={15} />
-                      {t(mobile && !selectingDownloads ? '选集下载' : `下载选中 (${selectedIdx.size})`)}
-                    </button>
+                    {downloadSuiteEnabled && (
+                      <button
+                        className={`btn ${mobile && !selectingDownloads ? 'btn-outline' : 'btn-primary'}`}
+                        disabled={submitting || (!mobile || selectingDownloads) && selectedIdx.size === 0}
+                        onClick={mobile && !selectingDownloads ? () => { setSelectedIdx(new Set()); setSelectingDownloads(true); } : downloadSelected}
+                      >
+                        <Download size={15} />
+                        {t(mobile && !selectingDownloads ? '选集下载' : `下载选中 (${selectedIdx.size})`)}
+                      </button>
+                    )}
                   </div>
                 </div>
               </>

@@ -1,10 +1,15 @@
-import { t, useLanguage, getLanguage } from '../i18n';
+import { t, tc as rawTc, matchesDramaQuery as rawMatches, useLanguage, getLanguage } from '../i18n';
+const tc = v => (typeof rawTc === 'function' ? rawTc(v) : v);
+const matchesDramaQuery = (text, q) => (typeof rawMatches === 'function' ? rawMatches(text, q) : (!q?.trim() || String(text || '').includes(q.trim())));
 import React, { useEffect, useRef, useState } from 'react';
 import { Play, RefreshCw, Upload, User } from './icons';
 import ReleaseCalendar from './ReleaseCalendar';
 import SeriesDetailDrawer from './SeriesDetailDrawer';
+import { ACCOUNT_QUICK_ACTIONS_SYNC_EVENT, syncAccountFollowsCache } from './SeriesQuickActions';
 import { readLocalLibrary } from '../localLibrary';
 import './AccountManagement.css';
+
+const FOLLOWS_PAGE_SIZE = 20;
 
 const LOGIN_REGION_STORAGE_KEY = 'hongguo.accountLoginRegion';
 const DEFAULT_LOGIN_REGIONS = [
@@ -65,7 +70,12 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
   const sectionRef = useRef('history');
   sectionRef.current = section;
   const [likes, setLikes] = useState({ items: [], hasMore: false, nextOffset: 0, loading: false, loaded: false });
-  const [reservations, setReservations] = useState({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0 });
+  const [likeQuery, setLikeQuery] = useState('');
+  const [likeBusyId, setLikeBusyId] = useState('');
+  const [follows, setFollows] = useState({ items: [], hasMore: false, nextOffset: 0, visibleCount: FOLLOWS_PAGE_SIZE, loading: false, loaded: false, loadMoreError: '' });
+  const [followQuery, setFollowQuery] = useState('');
+  const [followBusyId, setFollowBusyId] = useState('');
+  const [reservations, setReservations] = useState({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0, loadMoreError: '' });
   const reservationsOnlineRef = useRef(false);
   reservationsOnlineRef.current = reservations.online;
   const [messages, setMessages] = useState({ groupType: 10, items: [], hasMore: false, nextMaxMsgId: '', loading: false, loaded: false, unread: 0 });
@@ -73,8 +83,13 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
   messagesGroupRef.current = messages.groupType;
   const request = useRef(0);
   const historyRequest = useRef(0);
+  const followsRequest = useRef(0);
+  const followsSentinelRef = useRef(null);
+  const followsLoadingMoreRef = useRef(false);
   const likesRequest = useRef(0);
   const reservationsRequest = useRef(0);
+  const reservationsSentinelRef = useRef(null);
+  const reservationsLoadingMoreRef = useRef(false);
   const messagesRequest = useRef(0);
   const unreadRequest = useRef(0);
   const generation = useRef(0);
@@ -82,7 +97,11 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
   const mfaGeneration = useRef(0);
   const mfaPollTimer = useRef(null);
   const cooldownTimer = useRef(null);
-  const visibleRows = rows.filter(row => !query.trim() || row.series_title.includes(query.trim()));
+  const visibleRows = rows.filter(row => matchesDramaQuery(row.series_title, query));
+  const filteredFollows = follows.items.filter(row => matchesDramaQuery(row.series_title, followQuery));
+  const visibleFollows = filteredFollows.slice(0, follows.visibleCount);
+  const hasMoreFollows = visibleFollows.length < filteredFollows.length || follows.hasMore;
+  const visibleLikes = likes.items.filter(row => matchesDramaQuery(row.series_title, likeQuery));
   const selectedHistorySet = new Set(selectedHistoryIds);
   const allVisibleSelected = visibleRows.length > 0 && visibleRows.every(row => selectedHistorySet.has(row.series_id));
   const supportsDeleteHistory = Boolean(window.electronAPI?.deleteAccountHistory);
@@ -135,6 +154,110 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
     } catch {}
   };
 
+  const loadFollows = async (append = false) => {
+    if (!window.electronAPI?.getAccountFollows) return;
+    if (append && followsLoadingMoreRef.current) return;
+    const version = ++followsRequest.current;
+    const offset = append ? follows.nextOffset : 0;
+    followsLoadingMoreRef.current = append;
+    setFollows(prev => ({ ...prev, loading: true, loadMoreError: '' }));
+    try {
+      const res = append
+        ? await window.electronAPI.getAccountFollows({ offset, limit: FOLLOWS_PAGE_SIZE })
+        : await window.electronAPI.getAccountFollows();
+      if (version !== followsRequest.current) return;
+      if (!res?.success) throw new Error(res?.error || '追更列表加载失败');
+      const incoming = Array.isArray(res.items) ? res.items : Array.isArray(res.results) ? res.results : [];
+      if (res.signedIn === false) {
+        setFollows({ items: [], hasMore: false, nextOffset: 0, visibleCount: FOLLOWS_PAGE_SIZE, loading: false, loaded: true, loadMoreError: '' });
+        return;
+      }
+      setFollows(prev => {
+        let nextItems;
+        let freshCount = incoming.length;
+        if (append) {
+          const seen = new Set(prev.items.map(item => String(item.series_id)));
+          const fresh = incoming.filter(item => !seen.has(String(item.series_id)));
+          freshCount = fresh.length;
+          nextItems = fresh.length ? [...prev.items, ...fresh] : prev.items;
+        } else {
+          nextItems = incoming;
+        }
+        syncAccountFollowsCache(nextItems);
+        return {
+          items: nextItems,
+          hasMore: Boolean(res.hasMore) && (!append || freshCount > 0),
+          nextOffset: Number(res.nextOffset) || nextItems.length,
+          visibleCount: append ? Math.max(prev.visibleCount + FOLLOWS_PAGE_SIZE, nextItems.length) : FOLLOWS_PAGE_SIZE,
+          loading: false,
+          loaded: true,
+          loadMoreError: '',
+        };
+      });
+    } catch (failure) {
+      if (version !== followsRequest.current) return;
+      const msg = failure.message || '追更列表加载失败';
+      setFollows(prev => ({ ...prev, loading: false, loaded: true, loadMoreError: append ? msg : '' }));
+      setError(msg);
+    } finally {
+      if (version === followsRequest.current) {
+        followsLoadingMoreRef.current = false;
+      }
+    }
+  };
+
+  const loadMoreFollows = () => {
+    if (visibleFollows.length < filteredFollows.length) {
+      setFollows(prev => ({ ...prev, visibleCount: prev.visibleCount + FOLLOWS_PAGE_SIZE, loadMoreError: '' }));
+      return;
+    }
+    if (follows.hasMore && !follows.loading && !followsLoadingMoreRef.current) {
+      void loadFollows(true);
+    }
+  };
+
+  const cancelFollow = async item => {
+    const updater = window.electronAPI?.setAccountFollow || window.electronAPI?.setAccountFavorite;
+    if (!item?.series_id || busy || followBusyId || !updater) return;
+    setFollowBusyId(item.series_id);
+    setBusy(true);
+    setError('');
+    try {
+      const res = await updater(item.series_id, false);
+      if (!res?.success || res.signedIn === false) throw new Error(res?.error || '取消追更失败');
+      const confirmedItems = Array.isArray(res.items) ? res.items : (window.electronAPI?.setAccountFollow && Array.isArray(res.results) ? res.results : null);
+      setFollows(prev => {
+        const nextItems = confirmedItems || prev.items.filter(row => row.series_id !== item.series_id);
+        syncAccountFollowsCache(nextItems);
+        return { ...prev, items: nextItems };
+      });
+      setStatus(t('已取消追更《{0}》', [tc(item.series_title)]));
+    } catch (failure) {
+      setError(failure.message || '取消追更失败');
+    } finally {
+      setFollowBusyId('');
+      setBusy(false);
+    }
+  };
+
+  const cancelLike = async item => {
+    if (!item?.series_id || busy || likeBusyId || !window.electronAPI?.setSeriesLike) return;
+    setLikeBusyId(item.series_id);
+    setBusy(true);
+    setError('');
+    try {
+      const res = await window.electronAPI.setSeriesLike({ seriesId: item.series_id, liked: false });
+      if (!res?.success || res.signedIn === false) throw new Error(res?.error || '取消点赞失败');
+      setLikes(prev => ({ ...prev, items: prev.items.filter(row => row.series_id !== item.series_id) }));
+      setStatus(t('已取消点赞《{0}》', [tc(item.series_title)]));
+    } catch (failure) {
+      setError(failure.message || '取消点赞失败');
+    } finally {
+      setLikeBusyId('');
+      setBusy(false);
+    }
+  };
+
   const loadLikes = async (append = false) => {
     if (!window.electronAPI?.getAccountLikes) return;
     const version = ++likesRequest.current;
@@ -160,35 +283,56 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
 
   const loadReservations = async (online = reservations.online, append = false) => {
     if (!window.electronAPI?.getAccountReservations) return;
+    if (append && reservationsLoadingMoreRef.current) return;
     const version = ++reservationsRequest.current;
     const offset = append ? reservations.offset : 0;
+    reservationsLoadingMoreRef.current = append;
     setReservations(prev => ({
       ...prev,
       online,
       ...(!append && prev.online !== online ? { items: [], offset: 0, hasMore: false } : {}),
       loading: true,
+      loadMoreError: '',
     }));
     try {
       const res = await window.electronAPI.getAccountReservations({ online, offset, count: 20 });
       if (version !== reservationsRequest.current) return;
       if (!res?.success) throw new Error(res?.error || '预约列表加载失败');
       const items = res.items || [];
-      setReservations(prev => ({
-        ...prev,
-        online,
-        items: append ? [...prev.items, ...items] : items,
-        hasMore: Boolean(res.hasMore),
-        offset: Number(res.nextOffset) || offset + items.length,
-        loading: false,
-        loaded: true,
-        onlineNoticeCount: online
-          ? (Number.isFinite(Number(res.onlineTotal)) ? Number(res.onlineTotal) : (append ? prev.onlineNoticeCount : items.length))
-          : prev.onlineNoticeCount,
-      }));
+      setReservations(prev => {
+        let nextItems;
+        let freshCount = items.length;
+        if (append) {
+          const seen = new Set(prev.items.map(item => String(item.series_id)));
+          const fresh = items.filter(item => !seen.has(String(item.series_id)));
+          freshCount = fresh.length;
+          nextItems = fresh.length ? [...prev.items, ...fresh] : prev.items;
+        } else {
+          nextItems = items;
+        }
+        return {
+          ...prev,
+          online,
+          items: nextItems,
+          hasMore: Boolean(res.hasMore) && (!append || freshCount > 0),
+          offset: Number(res.nextOffset) || offset + items.length,
+          loading: false,
+          loaded: true,
+          loadMoreError: '',
+          onlineNoticeCount: online
+            ? (Number.isFinite(Number(res.onlineTotal)) ? Number(res.onlineTotal) : (append ? prev.onlineNoticeCount : items.length))
+            : prev.onlineNoticeCount,
+        };
+      });
     } catch (failure) {
       if (version !== reservationsRequest.current) return;
-      setReservations(prev => ({ ...prev, online, loading: false, loaded: true }));
-      setError(failure.message || '预约列表加载失败');
+      const msg = failure.message || '预约列表加载失败';
+      setReservations(prev => ({ ...prev, online, loading: false, loaded: true, loadMoreError: append ? msg : '' }));
+      setError(msg);
+    } finally {
+      if (version === reservationsRequest.current) {
+        reservationsLoadingMoreRef.current = false;
+      }
     }
   };
 
@@ -206,7 +350,7 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
         items: prev.items.filter(row => row.series_id !== item.series_id),
         onlineNoticeCount: isOnline ? Math.max(0, prev.onlineNoticeCount - 1) : prev.onlineNoticeCount,
       }));
-      setStatus(t('已移除预约《{0}》', [item.series_title]));
+      setStatus(t('已移除预约《{0}》', [tc(item.series_title)]));
     } catch (failure) {
       setError(failure.message || '取消预约失败');
     } finally {
@@ -270,11 +414,13 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
       if (result.signedIn) {
         await loadHistory();
         void loadUnreadAndOnline();
-        if (sectionRef.current === 'likes') void loadLikes(false);
+        if (sectionRef.current === 'follows') void loadFollows(false);
+        else if (sectionRef.current === 'likes') void loadLikes(false);
         else if (sectionRef.current === 'reservations') void loadReservations(reservationsOnlineRef.current, false);
         else if (sectionRef.current === 'messages') void loadMessages(messagesGroupRef.current, false);
       } else {
         historyRequest.current++;
+        followsRequest.current++;
         likesRequest.current++;
         reservationsRequest.current++;
         messagesRequest.current++;
@@ -282,8 +428,12 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
         setRows([]);
         setManagingHistory(false);
         setSelectedHistoryIds([]);
+        setFollowQuery('');
+        followsLoadingMoreRef.current = false;
+        reservationsLoadingMoreRef.current = false;
+        setFollows({ items: [], hasMore: false, nextOffset: 0, visibleCount: FOLLOWS_PAGE_SIZE, loading: false, loaded: false, loadMoreError: '' });
         setLikes({ items: [], hasMore: false, nextOffset: 0, loading: false, loaded: false });
-        setReservations({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0 });
+        setReservations({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0, loadMoreError: '' });
         setMessages({ groupType: 10, items: [], hasMore: false, nextMaxMsgId: '', loading: false, loaded: false, unread: 0 });
       }
     } catch (failure) {
@@ -605,13 +755,17 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
       const result = await window.electronAPI.logoutAccount?.();
       if (!result?.success) throw new Error(result?.error || '退出账号失败');
       historyRequest.current++;
+      followsRequest.current++;
       likesRequest.current++;
       reservationsRequest.current++;
       messagesRequest.current++;
       unreadRequest.current++;
-      setAccount(null); setProgress(null); setRows([]); setQuery(''); setManagingHistory(false); setSelectedHistoryIds([]);
+      setAccount(null); setProgress(null); setRows([]); setQuery(''); setFollowQuery(''); setManagingHistory(false); setSelectedHistoryIds([]);
+      followsLoadingMoreRef.current = false;
+      reservationsLoadingMoreRef.current = false;
+      setFollows({ items: [], hasMore: false, nextOffset: 0, visibleCount: FOLLOWS_PAGE_SIZE, loading: false, loaded: false, loadMoreError: '' });
       setLikes({ items: [], hasMore: false, nextOffset: 0, loading: false, loaded: false });
-      setReservations({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0 });
+      setReservations({ online: false, items: [], hasMore: false, offset: 0, loading: false, loaded: false, onlineNoticeCount: 0, loadMoreError: '' });
       setMessages({ groupType: 10, items: [], hasMore: false, nextMaxMsgId: '', loading: false, loaded: false, unread: 0 });
       setStatus(result.warning || '已退出红果账号，本机记录不受影响。');
     } catch (failure) { setError(failure.message || '退出账号失败，请重试'); }
@@ -642,7 +796,7 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
     const ids = [...new Set((Array.isArray(seriesIds) ? seriesIds : [seriesIds]).filter(Boolean))];
     if (!ids.length || busy || deletingHistory || !window.electronAPI?.deleteAccountHistory) return;
     const confirmText = ids.length === 1 && singleTitle
-      ? t('确定删除红果云端观看记录《{0}》吗？删除后将同步从官方 App 观看历史中移除。', [singleTitle])
+      ? t('确定删除红果云端观看记录《{0}》吗？删除后将同步从官方 App 观看历史中移除。', [tc(singleTitle)])
       : t('确定删除选中的 {0} 条红果云端观看记录吗？删除后将同步从官方 App 观看历史中移除。', [ids.length]);
     if (typeof window.confirm === 'function' && !window.confirm(confirmText)) return;
     const version = ++historyRequest.current;
@@ -662,7 +816,7 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
       }
       if (!result?.success) throw new Error(result?.error || '删除云端观看记录失败，请重试');
       setStatus(ids.length === 1 && singleTitle
-        ? t('已删除云端观看记录《{0}》', [singleTitle])
+        ? t('已删除云端观看记录《{0}》', [tc(singleTitle)])
         : t('已删除 {0} 条云端观看记录', [result.deleted || ids.length]));
     } catch (failure) {
       if (version === historyRequest.current) {
@@ -689,12 +843,30 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
     return () => {
       request.current++;
       historyRequest.current++;
+      followsRequest.current++;
       likesRequest.current++;
       reservationsRequest.current++;
       messagesRequest.current++;
       unreadRequest.current++;
     };
   }, [active]);
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return undefined;
+    const onQuickActionSync = (event) => {
+      const detail = event?.detail;
+      if (!detail || detail.kind !== 'follows') return;
+      if (Array.isArray(detail.items)) {
+        setFollows(prev => ({ ...prev, items: detail.items, loaded: true }));
+      } else if (detail.following === false && detail.seriesId) {
+        setFollows(prev => ({ ...prev, items: prev.items.filter(row => String(row.series_id) !== String(detail.seriesId)) }));
+      } else if (detail.following === true && account) {
+        if (sectionRef.current === 'follows') void loadFollows(false);
+        else setFollows(prev => ({ ...prev, loaded: false }));
+      }
+    };
+    window.addEventListener(ACCOUNT_QUICK_ACTIONS_SYNC_EVENT, onQuickActionSync);
+    return () => window.removeEventListener(ACCOUNT_QUICK_ACTIONS_SYNC_EVENT, onQuickActionSync);
+  }, [active, account]);
   useEffect(() => window.electronAPI.onAccountProgress?.(setProgress), []);
   useEffect(() => window.electronAPI.onAccountUpdated?.(result => {
     if (!active) return;
@@ -716,7 +888,41 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
     clearTimeout(pollTimer.current);
     stopMfaPolling();
     clearInterval(cooldownTimer.current);
+    followsLoadingMoreRef.current = false;
+    reservationsLoadingMoreRef.current = false;
   }, []);
+
+  // 「我的追更」滚动触底自动加载更多（先展开本地切片，见底后再自动拉取下一页；加载中防重入、出错断开等待手动重试）
+  useEffect(() => {
+    if (!active || !account || section !== 'follows' || !hasMoreFollows || follows.loading || follows.loadMoreError || !visibleFollows.length) return undefined;
+    const sentinel = followsSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver !== 'function') return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (followsLoadingMoreRef.current) return;
+      if (visibleFollows.length < filteredFollows.length) {
+        setFollows(prev => ({ ...prev, visibleCount: prev.visibleCount + FOLLOWS_PAGE_SIZE }));
+      } else if (follows.hasMore) {
+        void loadFollows(true);
+      }
+    }, { rootMargin: '400px 0px' });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [active, account, section, hasMoreFollows, follows.loading, follows.loadMoreError, follows.hasMore, visibleFollows.length, filteredFollows.length, followQuery]);
+
+  // 「我的预约」（待上线 / 已上线）滚动触底自动加载更多
+  useEffect(() => {
+    if (!active || !account || section !== 'reservations' || !reservations.hasMore || reservations.loading || reservations.loadMoreError || !reservations.items.length) return undefined;
+    const sentinel = reservationsSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver !== 'function') return undefined;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some(entry => entry.isIntersecting)) return;
+      if (reservationsLoadingMoreRef.current) return;
+      void loadReservations(reservations.online, true);
+    }, { rootMargin: '400px 0px' });
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [active, account, section, reservations.online, reservations.hasMore, reservations.loading, reservations.loadMoreError, reservations.items.length]);
 
   useEffect(() => { setAvatarFailed(false); }, [account?.avatar, account?.id]);
 
@@ -736,7 +942,7 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
               : <User size={24} />}
           </span>
           <div className="account-profile-id">
-            <strong>{account.nickname}</strong>
+            <strong>{tc(account.nickname)}</strong>
             <small>{t("已登录红果账号")}</small>
           </div>
           <div className="account-profile-count">
@@ -754,7 +960,7 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
             : progress.uploading ? t("正在上传观看进度…")
             : progress.pending ? t("还有 {0} 部待同步，点击「刷新记录」重试。", [progress.pending])
             : progress.lastUpload ? t("最近上报成功 · 《{0}》第 {1} 集 {2} 秒",
-              [progress.lastUpload.title, progress.lastUpload.index, progress.lastUpload.seconds])
+              [tc(progress.lastUpload.title), progress.lastUpload.index, progress.lastUpload.seconds])
             : t("已开启，在线播放时每 15 秒及暂停时上报。")}</p>
         </div> : <p>{t("最近 50 部；不会批量导入本机记录")}</p>}
         <div className="account-page-actions">
@@ -881,6 +1087,8 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
             onClick={() => setSection('history')}>{t("观看记录")}<span>{rows.length}</span></button>
           <button type="button" role="tab" aria-selected={section === 'favorites'} aria-controls="account-favorites-panel"
             onClick={() => setSection('favorites')}>{t("收藏与上新")}</button>
+          {window.electronAPI?.getAccountFollows && <button type="button" role="tab" aria-selected={section === 'follows'} aria-controls="account-follows-panel"
+            onClick={() => { setSection('follows'); if (account && !follows.loaded) void loadFollows(false); }}>{t("我的追更")}{follows.items.length > 0 && <span>{follows.items.length}</span>}</button>}
           {window.electronAPI?.getAccountLikes && <button type="button" role="tab" aria-selected={section === 'likes'} aria-controls="account-likes-panel"
             onClick={() => { setSection('likes'); if (account && !likes.loaded) void loadLikes(false); }}>{t("我的点赞")}{likes.items.length > 0 && <span>{likes.items.length}</span>}</button>}
           {window.electronAPI?.getAccountReservations && <button type="button" role="tab" aria-selected={section === 'reservations'} aria-controls="account-reservations-panel"
@@ -923,81 +1131,164 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
             : historyLoading && !rows.length ? <div className="account-history-empty" role="status">{t("正在读取 APP 观看记录…")}</div>
             : !rows.length ? <div className="account-history-empty">{t("APP 还没有观看记录。")}</div>
             : !visibleRows.length ? <div className="account-history-empty">{t("没有匹配的 APP 记录。")}</div>
-            : <ul className="account-history-list">{visibleRows.map(row => <li key={row.series_id} className="account-history-item">
-              {managingHistory && supportsDeleteHistory && (
-                <label className="account-history-check">
-                  <input type="checkbox" checked={selectedHistorySet.has(row.series_id)} disabled={busy || deletingHistory}
-                    aria-label={t("选择 {0}", [row.series_title])}
-                    onChange={() => toggleHistorySelection(row.series_id)} />
-                </label>
-              )}
-              <button type="button" className="account-history-open" disabled={busy || deletingHistory}
-                onClick={() => (managingHistory && supportsDeleteHistory ? toggleHistorySelection(row.series_id) : open(row))}
-                aria-label={managingHistory && supportsDeleteHistory
-                  ? t("选择 {0}", [row.series_title])
-                  : t(`继续观看 ${row.series_title} 第${row.vid_index}集`)}>
-                <span className="account-history-cover">
-                  {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
-                  <Play size={18} />
-                </span>
-                <span className="account-history-copy">
-                  <strong>{row.series_title}</strong>
-                  <small>{t("看到第 ")}{row.vid_index || '?'}{t(" 集")}{row.total ? t(' / 共 {0} 集', [row.total]) : ''} · {Math.floor((row.currentTime || 0) / 60)}:{String(Math.floor((row.currentTime || 0) % 60)).padStart(2, '0')}</small>
-                  <small>{t(row.updatedAt ? new Date(row.updatedAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '时间未知')}</small>
-                </span>
-                {!managingHistory && <span className="account-history-action"><Play size={14} />{t("继续观看")}</span>}
-              </button>
-              {!managingHistory && supportsDeleteHistory && (
-                <button type="button" className="btn btn-outline btn-sm account-history-delete-btn official-favorite-remove"
-                  disabled={busy || deletingHistory}
-                  onClick={() => deleteHistoryItems([row.series_id], row.series_title)}>
-                  {t("删除记录")}
+            : <ul className="account-drama-grid">{visibleRows.map(row => {
+              const selected = selectedHistorySet.has(row.series_id);
+              const progressText = `${t("看到第 ")}${row.vid_index || '?'}${t(" 集")}${row.total ? t(' / 共 {0} 集', [row.total]) : ''}`;
+              const timeText = `${Math.floor((row.currentTime || 0) / 60)}:${String(Math.floor((row.currentTime || 0) % 60)).padStart(2, '0')}`;
+              const updatedText = row.updatedAt
+                ? new Date(row.updatedAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                : t('时间未知');
+              return <li key={row.series_id} className={`account-drama-card${managingHistory && selected ? ' is-selected' : ''}`}>
+                <button type="button" className="account-drama-card-open" disabled={busy || deletingHistory}
+                  onClick={() => (managingHistory && supportsDeleteHistory ? toggleHistorySelection(row.series_id) : open(row))}
+                  aria-label={managingHistory && supportsDeleteHistory
+                    ? t("选择 {0}", [row.series_title])
+                    : t(`继续观看 ${row.series_title} 第${row.vid_index}集`)}>
+                  <span className="account-drama-card-cover">
+                    {managingHistory && supportsDeleteHistory && (
+                      <span className={`account-drama-card-check${selected ? ' is-checked' : ''}`} aria-hidden="true">{selected ? '✓' : ''}</span>
+                    )}
+                    {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
+                    <Play size={18} />
+                  </span>
+                  <span className="account-drama-card-body">
+                    <strong className="account-drama-card-title" title={tc(row.series_title)}>{tc(row.series_title)}</strong>
+                    <span className="account-drama-card-meta">
+                      <span className="account-drama-badge">{progressText}</span>
+                      <span className="account-drama-date">{timeText}</span>
+                    </span>
+                    <span className="account-drama-card-intro">{updatedText}</span>
+                  </span>
                 </button>
-              )}
-              {!managingHistory && (
-                <button type="button" className="btn btn-outline btn-sm account-history-delete-btn"
-                  disabled={busy || deletingHistory}
-                  aria-label={t(`查看《${row.series_title}》详情`)}
-                  onClick={() => setDetailSeries({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '' })}>
-                  {t("详情")}
-                </button>
-              )}
-            </li>)}</ul>}
+                {managingHistory && supportsDeleteHistory ? (
+                  <div className="account-drama-card-actions">
+                    <label className="account-drama-select-label">
+                      <input type="checkbox" checked={selected} disabled={busy || deletingHistory}
+                        aria-label={t("选择 {0}", [row.series_title])}
+                        onChange={() => toggleHistorySelection(row.series_id)} />
+                      <span>{t(selected ? '已选中' : '点击选中')}</span>
+                    </label>
+                  </div>
+                ) : (
+                  <div className="account-drama-card-actions">
+                    <button type="button" className="btn btn-sm account-drama-btn-play" disabled={busy || deletingHistory} onClick={() => open(row)}>
+                      <Play size={13} />{t("播放")}
+                    </button>
+                    <button type="button" className="btn btn-outline btn-sm account-drama-btn" disabled={busy || deletingHistory}
+                      aria-label={t(`查看《${row.series_title}》详情`)}
+                      onClick={() => setDetailSeries({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '' })}>
+                      {t("详情")}
+                    </button>
+                    {supportsDeleteHistory && (
+                      <button type="button" className="btn btn-outline btn-sm account-drama-btn-danger" disabled={busy || deletingHistory}
+                        onClick={() => deleteHistoryItems([row.series_id], row.series_title)}>
+                        {t("删除记录")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </li>;
+            })}</ul>}
         </section>
 
         <section id="account-favorites-panel" role="tabpanel" hidden={section !== 'favorites'} className="account-panel account-favorites-panel">
           <ReleaseCalendar active={active && section === 'favorites'} opening={opening} onPlay={onPlay} onNavigate={onNavigate} onOpenDetail={setDetailSeries} embedded />
         </section>
 
-        <section id="account-likes-panel" role="tabpanel" hidden={section !== 'likes'} className="account-panel">
+        <section id="account-follows-panel" role="tabpanel" hidden={section !== 'follows'} className="account-panel">
           <div className="account-history-heading">
-            <h3>{t("我的点赞")}</h3>
-            <button className="btn btn-outline btn-sm" type="button" disabled={!account || likes.loading} onClick={() => loadLikes(false)}>
-              <RefreshCw size={14} />{t("刷新")}
-            </button>
+            <h3>{t("我的追更")}</h3>
+            <div className="account-history-tools">
+              <label>{t("搜索")}<input className="input-field" type="search" value={followQuery} onChange={event => { setFollowQuery(event.target.value); if (follows.loadMoreError) setFollows(prev => ({ ...prev, loadMoreError: '' })); }} placeholder={t("输入剧名")} /></label>
+              <button className="btn btn-outline btn-sm" type="button" disabled={!account || follows.loading} onClick={() => loadFollows(false)}>
+                <RefreshCw size={14} />{t("刷新")}
+              </button>
+            </div>
           </div>
-          {!account ? <div className="account-history-empty">{t("请先登录红果账号查看点赞记录。")}</div>
-            : likes.loading && !likes.items.length ? <div className="account-history-empty" role="status">{t("正在读取点赞列表…")}</div>
-            : !likes.items.length ? <div className="account-history-empty">{t("还没有点赞的短剧。")}</div>
+          {!account ? <div className="account-history-empty">{t("请先登录红果账号查看追更列表。")}</div>
+            : follows.loading && !follows.items.length ? <div className="account-history-empty" role="status">{t("正在读取追更列表…")}</div>
+            : !follows.items.length ? <div className="account-history-empty">{t("还没有追更的短剧。")}</div>
+            : !visibleFollows.length ? <div className="account-history-empty">{t("没有匹配的追更短剧。")}</div>
             : <>
-              <ul className="account-history-list">{likes.items.map(row => <li key={row.series_id} className="official-favorite-item">
-                <button type="button" className="official-favorite-open" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
-                  <span className="account-history-cover">
+              <ul className="account-drama-grid">{visibleFollows.map(row => <li key={row.series_id} className="account-drama-card">
+                <button type="button" className="account-drama-card-open" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
+                  <span className="account-drama-card-cover">
                     {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
                     <Play size={18} />
                   </span>
-                  <span className="account-history-copy">
-                    <strong>{row.series_title}</strong>
-                    <small>{row.total ? t('共 {0} 集', [row.total]) : t('集数未知')}{row.intro ? ` · ${row.intro.slice(0, 48)}` : ''}</small>
+                  <span className="account-drama-card-body">
+                    <strong className="account-drama-card-title" title={tc(row.series_title)}>{tc(row.series_title)}</strong>
+                    <span className="account-drama-card-meta">
+                      <span className="account-drama-badge">{row.total ? t('共 {0} 集', [row.total]) : t('集数未知')}</span>
+                      {row.collectedAt ? <span className="account-drama-date" title={t('追更时间：{0}', [new Date(row.collectedAt).toLocaleDateString(getLanguage())])}>{new Date(row.collectedAt).toLocaleDateString(getLanguage())}</span> : null}
+                    </span>
+                    {row.intro && <span className="account-drama-card-intro" title={tc(row.intro)}>{tc(row.intro)}</span>}
                   </span>
-                  <span className="account-history-action"><Play size={14} />{t("播放")}</span>
                 </button>
-                <div className="official-favorite-actions">
-                  <button type="button" className="btn btn-outline btn-sm" disabled={busy}
+                <div className="account-drama-card-actions">
+                  <button type="button" className="btn btn-sm account-drama-btn-play" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
+                    <Play size={13} />{t("播放")}
+                  </button>
+                  <button type="button" className="btn btn-outline btn-sm account-drama-btn" disabled={busy}
                     aria-label={t(`查看《${row.series_title}》详情`)}
                     onClick={() => setDetailSeries({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '', description: row.intro || '' })}>
                     {t("详情")}
                   </button>
+                  <button type="button" className="btn btn-outline btn-sm account-drama-btn-danger" disabled={busy || followBusyId === row.series_id} onClick={() => cancelFollow(row)}>
+                    {t(followBusyId === row.series_id ? '处理中…' : '取消追更')}
+                  </button>
+                </div>
+              </li>)}</ul>
+              {hasMoreFollows && <div ref={followsSentinelRef} className="account-load-more">
+                {follows.loadMoreError && <span className="account-load-more-error" role="alert">{t(follows.loadMoreError)}</span>}
+                <button type="button" className="btn btn-outline btn-sm" disabled={follows.loading} onClick={loadMoreFollows}>{t(follows.loading ? '加载中…' : '加载更多')}</button>
+              </div>}
+            </>}
+        </section>
+
+        <section id="account-likes-panel" role="tabpanel" hidden={section !== 'likes'} className="account-panel">
+          <div className="account-history-heading">
+            <h3>{t("我的点赞")}</h3>
+            <div className="account-history-tools">
+              <label>{t("搜索")}<input className="input-field" type="search" value={likeQuery} onChange={event => setLikeQuery(event.target.value)} placeholder={t("输入剧名")} /></label>
+              <button className="btn btn-outline btn-sm" type="button" disabled={!account || likes.loading} onClick={() => loadLikes(false)}>
+                <RefreshCw size={14} />{t("刷新")}
+              </button>
+            </div>
+          </div>
+          {!account ? <div className="account-history-empty">{t("请先登录红果账号查看点赞记录。")}</div>
+            : likes.loading && !likes.items.length ? <div className="account-history-empty" role="status">{t("正在读取点赞列表…")}</div>
+            : !likes.items.length ? <div className="account-history-empty">{t("还没有点赞的短剧。")}</div>
+            : !visibleLikes.length ? <div className="account-history-empty">{t("没有匹配的点赞短剧。")}</div>
+            : <>
+              <ul className="account-drama-grid">{visibleLikes.map(row => <li key={row.series_id} className="account-drama-card">
+                <button type="button" className="account-drama-card-open" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
+                  <span className="account-drama-card-cover">
+                    {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
+                    <Play size={18} />
+                  </span>
+                  <span className="account-drama-card-body">
+                    <strong className="account-drama-card-title" title={tc(row.series_title)}>{tc(row.series_title)}</strong>
+                    <span className="account-drama-card-meta">
+                      <span className="account-drama-badge">{row.total ? t('共 {0} 集', [row.total]) : t('集数未知')}</span>
+                    </span>
+                    {row.intro && <span className="account-drama-card-intro" title={tc(row.intro)}>{tc(row.intro)}</span>}
+                  </span>
+                </button>
+                <div className="account-drama-card-actions">
+                  <button type="button" className="btn btn-sm account-drama-btn-play" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
+                    <Play size={13} />{t("播放")}
+                  </button>
+                  <button type="button" className="btn btn-outline btn-sm account-drama-btn" disabled={busy}
+                    aria-label={t(`查看《${row.series_title}》详情`)}
+                    onClick={() => setDetailSeries({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '', description: row.intro || '' })}>
+                    {t("详情")}
+                  </button>
+                  {window.electronAPI?.setSeriesLike && (
+                    <button type="button" className="btn btn-outline btn-sm account-drama-btn-danger" disabled={busy || likeBusyId === row.series_id} onClick={() => cancelLike(row)}>
+                      {t(likeBusyId === row.series_id ? '处理中…' : '取消点赞')}
+                    </button>
+                  )}
                 </div>
               </li>)}</ul>
               {likes.hasMore && <div className="account-load-more">
@@ -1020,31 +1311,58 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
             : reservations.loading && !reservations.items.length ? <div className="account-history-empty" role="status">{t("正在读取预约列表…")}</div>
             : !reservations.items.length ? <div className="account-history-empty">{t(reservations.online ? '暂无已上线的预约短剧。' : '暂无待上线的预约短剧。')}</div>
             : <>
-              <ul className="account-history-list">{reservations.items.map(row => <li key={row.series_id} className="official-favorite-item">
-                <button type="button" className="official-favorite-open" disabled={busy || !reservations.online} onClick={() => reservations.online && openCloudSeries(row.series_id)}>
-                  <span className="account-history-cover">
-                    {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
-                    <Play size={18} />
-                  </span>
-                  <span className="account-history-copy">
-                    <strong>{row.series_title}</strong>
-                    <small>{row.note || (row.publishAt ? t('预计上线：{0}', [new Date(row.publishAt).toLocaleDateString(getLanguage())]) : row.total ? t('共 {0} 集', [row.total]) : t('已预约'))}</small>
-                    {row.intro && <span className="official-favorite-intro">{row.intro}</span>}
-                  </span>
-                  {reservations.online && <span className="account-history-action"><Play size={14} />{t("播放")}</span>}
-                </button>
-                <div className="official-favorite-actions">
-                  <button type="button" className="btn btn-outline btn-sm" disabled={busy} onClick={() => cancelReservation(row)}>
-                    {t(reservations.online ? '删除记录' : '取消预约')}
+              <ul className="account-drama-grid">{reservations.items.map(row => {
+                const statusNote = row.note
+                  ? tc(t(row.note))
+                  : (row.publishAt
+                    ? t('预计上线：{0}', [new Date(row.publishAt).toLocaleDateString(getLanguage())])
+                    : row.total ? t('共 {0} 集', [row.total]) : t('已预约'));
+                const openDetail = () => setDetailSeries({
+                  series_id: row.series_id,
+                  series_title: row.series_title,
+                  cover: row.cover || '',
+                  description: row.intro || '',
+                  online: reservations.online,
+                  upcoming: !reservations.online,
+                  note: row.note || '',
+                  publishAt: row.publishAt || 0,
+                });
+                return <li key={row.series_id} className="account-drama-card">
+                  <button type="button" className={`account-drama-card-open ${reservations.online ? '' : 'is-upcoming'}`} disabled={busy} onClick={() => (reservations.online ? openCloudSeries(row.series_id) : openDetail())}>
+                    <span className="account-drama-card-cover">
+                      {row.cover && <img src={row.cover} alt="" loading="lazy" onError={event => event.currentTarget.remove()} />}
+                      <Play size={18} />
+                    </span>
+                    <span className="account-drama-card-body">
+                      <strong className="account-drama-card-title" title={tc(row.series_title)}>{tc(row.series_title)}</strong>
+                      <span className="account-drama-card-meta">
+                        <span className={`account-drama-badge ${reservations.online ? 'is-online' : 'is-upcoming'}`}>
+                          {t(reservations.online ? '已上线' : '待上线')}
+                        </span>
+                        <span className="account-drama-date" title={statusNote}>{statusNote}</span>
+                      </span>
+                      {row.intro && <span className="account-drama-card-intro" title={tc(row.intro)}>{tc(row.intro)}</span>}
+                    </span>
                   </button>
-                  <button type="button" className="btn btn-outline btn-sm" disabled={busy}
-                    aria-label={t(`查看《${row.series_title}》详情`)}
-                    onClick={() => setDetailSeries({ series_id: row.series_id, series_title: row.series_title, cover: row.cover || '', description: row.intro || '', online: reservations.online, upcoming: !reservations.online, note: row.note || '', publishAt: row.publishAt || 0 })}>
-                    {t("详情")}
-                  </button>
-                </div>
-              </li>)}</ul>
-              {reservations.hasMore && <div className="account-load-more">
+                  <div className="account-drama-card-actions">
+                    {reservations.online && (
+                      <button type="button" className="btn btn-sm account-drama-btn-play" disabled={busy} onClick={() => openCloudSeries(row.series_id)}>
+                        <Play size={13} />{t("播放")}
+                      </button>
+                    )}
+                    <button type="button" className="btn btn-outline btn-sm account-drama-btn" disabled={busy}
+                      aria-label={t(`查看《${row.series_title}》详情`)}
+                      onClick={openDetail}>
+                      {t("详情")}
+                    </button>
+                    <button type="button" className="btn btn-outline btn-sm account-drama-btn-danger" disabled={busy} onClick={() => cancelReservation(row)}>
+                      {t(reservations.online ? '删除记录' : '取消预约')}
+                    </button>
+                  </div>
+                </li>;
+              })}</ul>
+              {reservations.hasMore && <div ref={reservationsSentinelRef} className="account-load-more">
+                {reservations.loadMoreError && <span className="account-load-more-error" role="alert">{t(reservations.loadMoreError)}</span>}
                 <button type="button" className="btn btn-outline btn-sm" disabled={reservations.loading} onClick={() => loadReservations(reservations.online, true)}>{t(reservations.loading ? '加载中…' : '加载更多')}</button>
               </div>}
             </>}
@@ -1064,15 +1382,26 @@ export default function AccountManagement({ active = true, opening = '', onPlay,
             : messages.loading && !messages.items.length ? <div className="account-history-empty" role="status">{t("正在读取互动消息…")}</div>
             : !messages.items.length ? <div className="account-history-empty">{t("暂时没有新的互动消息。")}</div>
             : <>
-              <ul className="account-message-list">{messages.items.map(msg => <li key={msg.id || `${msg.createdAt}:${msg.content}`} className="account-message-item">
-                <div className="account-message-head">
-                  <strong>{msg.senderName || t('红果用户')}</strong>
-                  <small>{msg.createdAt ? new Date(msg.createdAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}</small>
+              <ul className="account-message-grid">{messages.items.map(msg => <li key={msg.id || `${msg.createdAt}:${msg.content}`} className="account-message-card">
+                <div className="account-message-card-main">
+                  <div className="account-message-head">
+                    <strong>{msg.senderName ? tc(msg.senderName) : t('红果用户')}</strong>
+                    <small>{msg.createdAt ? new Date(msg.createdAt).toLocaleString(getLanguage(), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ''}</small>
+                  </div>
+                  {msg.content && <p className="account-message-body">{tc(msg.content)}</p>}
+                  {msg.quote && <p className="account-message-quote">{tc(msg.quote)}</p>}
                 </div>
-                {msg.content && <p className="account-message-body">{msg.content}</p>}
-                {msg.quote && <p className="account-message-quote">{msg.quote}</p>}
-                {msg.seriesId && <button type="button" className="btn btn-outline btn-sm" disabled={busy}
-                  onClick={() => openCloudSeries(msg.seriesId)}>{t("打开对应短剧")}</button>}
+                {msg.seriesId && (
+                  <div className="account-drama-card-actions">
+                    <button type="button" className="btn btn-sm account-drama-btn-play" disabled={busy} onClick={() => openCloudSeries(msg.seriesId)}>
+                      <Play size={13} />{t("播放")}
+                    </button>
+                    <button type="button" className="btn btn-outline btn-sm account-drama-btn" disabled={busy}
+                      onClick={() => setDetailSeries({ series_id: msg.seriesId, series_title: msg.seriesTitle || msg.quote || t('短剧详情'), cover: msg.cover || '' })}>
+                      {t("详情")}
+                    </button>
+                  </div>
+                )}
               </li>)}</ul>
               {messages.hasMore && <div className="account-load-more">
                 <button type="button" className="btn btn-outline btn-sm" disabled={messages.loading} onClick={() => loadMessages(messages.groupType, true)}>{t(messages.loading ? '加载中…' : '加载更多')}</button>

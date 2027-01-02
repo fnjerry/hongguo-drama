@@ -113,7 +113,13 @@ const convertBytevc2 = lazyFn('./src/native/bytevc2', 'convertBytevc2');
 const { createCompatQueue } = require('./src/native/compat-queue');
 const hardwareEncoding = lazyModule('./src/native/hardware-encoder');
 const { createDownloadTemporary, downloadTemporaryOwner, inspectDownloadTemporary, cleanupDownloadTemporary } = require('./src/native/download-temporary');
-const { readFileIdentity, readFileIdentityAsync, sameFileObject } = require('./src/native/file-identity');
+const { readFileIdentity, readFileIdentityAsync, sameFileObject, sameFileVolume } = require('./src/native/file-identity');
+const {
+  resolvePersistentFsId,
+  volumeMatchesIdentity,
+  reconcileLinuxTaskIdentitySync,
+  reconcileLinuxTaskIdentityAsync,
+} = require('./src/native/fs-identity');
 const { localMediaEnv } = require('./src/native/child-env');
 const { safeErrorText, sanitizeLogValue, sanitizeIpcValue } = require('./src/native/error-text');
 const { createIpcBoundary } = require('./src/native/ipc-boundary');
@@ -142,6 +148,8 @@ const { episodeDisplayTitle } = require('./src/native/xifan');
 const store = require('./src/store');
 const watchHistory = lazyModule('./src/native/watch-history');
 const { normalizeCoverUrl } = require('./src/native/cover-url');
+const { attachContextMenu } = require('./src/native/context-menu');
+const { partitionClearableMergeTasks, isActiveMergeTask } = require('./src/native/merge-records');
 const { createAccountService, safeMessage: accountSafeMessage } = require('./src/native/account-session');
 const seriesSearch = lazyModule('./src/native/series-search');
 const { searchHongguo, HongguoSearchError, classifyRequestError } = require('./src/native/hongguo-search');
@@ -180,6 +188,7 @@ const { createStealthController } = require('./src/native/stealth-window');
 const { DEFAULT_STEALTH_WAKE_REGION, validateStealthWakeRegion, normalizeStealthWakeRegion } = require('./src/native/stealth-region');
 const { createBossKeyController } = require('./src/native/boss-key');
 const { createDesktopUxController } = require('./src/native/desktop-ux');
+const { createModuleLifecycle } = require('./src/native/module-lifecycle');
 const fetchSearchSuggest = lazyFn('./src/native/discovery-extras', 'fetchSearchSuggest');
 const resolveShareLink = lazyFn('./src/native/discovery-extras', 'resolveShareLink');
 const generateShareLink = lazyFn('./src/native/discovery-extras', 'generateShareLink');
@@ -399,6 +408,12 @@ function getDefaultSettings() {
     background_compat_transcode: false,
     // 播放页关灯模式：压暗周围界面（默认关闭）
     lights_off_mode: false,
+    // 纯刷剧模式与弹幕控件默认配置
+    pure_watch_mode: false,
+    show_danmaku_controls: true,
+    // 模块化 DIY 开关（唯一真源：默认全部开启，存已关闭模块 ID 列表）
+    disabled_modules: [],
+    module_preset: 'full',
     // 窗口托盘常驻与鼠标穿透全局快捷键
     tray_enabled: false,
     mouse_passthrough_key: 'CommandOrControl+Shift+T',
@@ -474,24 +489,30 @@ app.on('login', (event, _webContents, _details, authInfo, callback) => {
 /** 统一入口：设置变化或启动时调用 */
 async function applyProxySettings(settings) {
   const resolved = await proxyManager.apply(settings);
-  await siteAuthManager?.syncProxy({ settings, resolved, startupFallback: false }).catch(() => {});
+  if (!(Array.isArray(settings?.disabled_modules) && settings.disabled_modules.includes('multi_sources'))) {
+    await siteAuthManager?.syncProxy({ settings, resolved, startupFallback: false }).catch(() => {});
+  }
   return resolved;
 }
 
 async function applyProxyWithTimeout(settings, timeoutMs) {
   const resolved = await proxyManager.withTimeout(settings, timeoutMs);
-  await siteAuthManager?.syncProxy({ settings, resolved, startupFallback: false }).catch(() => {});
+  if (!(Array.isArray(settings?.disabled_modules) && settings.disabled_modules.includes('multi_sources'))) {
+    await siteAuthManager?.syncProxy({ settings, resolved, startupFallback: false }).catch(() => {});
+  }
   return resolved;
 }
 
 /** 启动时先尝试已保存代理；坏配置临时直连，保证窗口能打开让用户修复。 */
 async function applyProxyForStartup(settings) {
   const result = await proxyManager.startup(settings);
-  await siteAuthManager?.syncProxy({
-    settings,
-    resolved: proxyManager.desired || resolveProxyConfig(settings),
-    startupFallback: result?.fallback === true,
-  }).catch(() => {});
+  if (!(Array.isArray(settings?.disabled_modules) && settings.disabled_modules.includes('multi_sources'))) {
+    await siteAuthManager?.syncProxy({
+      settings,
+      resolved: proxyManager.desired || resolveProxyConfig(settings),
+      startupFallback: result?.fallback === true,
+    }).catch(() => {});
+  }
   return result;
 }
 
@@ -505,7 +526,17 @@ function getCurrentSettings() {
   merged.stealth_wake_region = normalizeStealthWakeRegion(merged.stealth_wake_region);
   merged.fast_conversion = merged.fast_conversion === true;
   merged.lights_off_mode = merged.lights_off_mode === true;
+  merged.pure_watch_mode = merged.pure_watch_mode === true;
+  merged.show_danmaku_controls = merged.show_danmaku_controls !== false;
   merged.background_compat_transcode = merged.background_compat_transcode === true;
+  {
+    const validModIds = new Set(['discover_browse', 'hot_feed', 'new_dramas', 'immersive_feed', 'search_resolve', 'watch_history', 'danmaku_community', 'playback_enhance', 'dlna_cast', 'stealth_desk', 'my_library_nav', 'sidebar_quick_tools', 'download_suite', 'hongguo_account', 'multi_sources', 'diagnostics_ai', 'updates_announcements']);
+    const rawMods = Array.isArray(merged.disabled_modules) ? merged.disabled_modules : [];
+    merged.disabled_modules = [...new Set(rawMods.filter(id => typeof id === 'string' && validModIds.has(id)))];
+    merged.module_preset = ['full', 'minimal_watch', 'downloader', 'desk_stealth', 'custom'].includes(merged.module_preset)
+      ? merged.module_preset
+      : (merged.disabled_modules.length === 0 ? 'full' : 'custom');
+  }
   if (typeof normalizeDownloadCodec === 'function') {
     try { merged.download_codec = normalizeDownloadCodec(merged.download_codec); }
     catch (_) { merged.download_codec = 'h264'; }
@@ -591,12 +622,50 @@ function loadDownloadTasks() {
   });
 }
 
+let identityMigrationSaveTimer = null;
+
+function scheduleIdentityMigrationSave() {
+  if (identityMigrationSaveTimer) return;
+  identityMigrationSaveTimer = setTimeout(() => {
+    identityMigrationSaveTimer = null;
+    try { saveDownloadTasks({ notify: false }); } catch (_) { /* The next user-approved save will retry the migration. */ }
+  }, 150);
+  identityMigrationSaveTimer.unref?.();
+}
+
+function reconcileTaskIdentitySync(task) {
+  if (!task || task.nasDestination) return false;
+  const result = reconcileLinuxTaskIdentitySync(task, {
+    readFileIdentity,
+    legacyFileMatches,
+  });
+  if (result.changed && downloadTasks.includes(task)) scheduleIdentityMigrationSave();
+  return result.changed;
+}
+
+async function reconcileTaskIdentityAsync(task) {
+  if (!task || task.nasDestination) return false;
+  const result = await reconcileLinuxTaskIdentityAsync(task, {
+    readFileIdentityAsync,
+    legacyFileMatchesAsync,
+  });
+  if (result.changed && downloadTasks.includes(task)) scheduleIdentityMigrationSave();
+  return result.changed;
+}
+
 async function migrateDownloadTaskIdentitiesDeferred() {
   if (deferredIdentityMigrationStarted) return;
   deferredIdentityMigrationStarted = true;
   let migrated = false;
   const snapshot = [...downloadTasks];
   for (const task of snapshot) {
+    try {
+      const linuxResult = await reconcileLinuxTaskIdentityAsync(task, {
+        readFileIdentityAsync,
+        legacyFileMatchesAsync,
+      });
+      if (linuxResult.changed) migrated = true;
+    } catch (_) {}
     if (task.status !== 'completed' || !task.savePath) continue;
     if (task.fileIdentity && task.fileIdentity.contentHash) continue;
     try {
@@ -610,7 +679,11 @@ async function migrateDownloadTaskIdentitiesDeferred() {
       } else if (!task.fileIdentity.contentHash) {
         const current = await readFileIdentityAsync(task.savePath);
         if (!sameFileObject(task.fileIdentity, current)) continue;
-        task.fileIdentity = { ...task.fileIdentity, contentHash: current.contentHash };
+        task.fileIdentity = {
+          ...task.fileIdentity,
+          contentHash: current.contentHash,
+          ...(current.fsId && !task.fileIdentity.fsId ? { fsId: current.fsId } : {}),
+        };
         migrated = true;
       }
     } catch (_) {}
@@ -679,7 +752,7 @@ function rebuildSeriesRegistryFromTasks() {
 }
 
 function saveDownloadTasks(options = {}) {
-  const { notify = true, queueOnly = false } = options;
+  const { notify = true, queueOnly = false, manualPause = false } = options;
   invalidateSeriesProgress();
   const serializable = downloadTasks.map((task) => {
     const rest = {};
@@ -695,7 +768,12 @@ function saveDownloadTasks(options = {}) {
   });
   store.saveTasks(serializable);
   try { sqliteStore?.syncDownloadsSnapshot(serializable); } catch (_) {}
-  if (notify) sendToRenderer('download-queue-changed', queueOnly ? { queueOnly: true } : {});
+  if (notify) {
+    emitDownloadQueueChanged({
+      ...(queueOnly ? { queueOnly: true } : {}),
+      ...(manualPause ? { manualPause: true } : {}),
+    });
+  }
 }
 
 /** 重试/继续类操作在持久化失败时恢复任务字段与队列，避免未保存的任务随后被启动。 */
@@ -715,7 +793,7 @@ function restoreQueueTasks(snapshot) {
   for (const { task } of snapshot.snapshots) {
     if (task.status === 'failed' && task.retryAt) armSourceRetry(task);
   }
-  sendToRenderer('download-queue-changed', {});
+  emitDownloadQueueChanged({});
 }
 
 // ===== 短剧档案（播放页据此列出完整分集）=====
@@ -794,6 +872,25 @@ function visibleSeries() {
 }
 
 // ===== 下载队列调度 =====
+function countActiveDownloadTasks() {
+  let count = 0;
+  for (const task of downloadTasks) {
+    if (task && (task.status === 'downloading' || task.status === 'pending')) count += 1;
+  }
+  return count;
+}
+
+function countRetryingDownloadTasks() {
+  return typeof sourceRetryTimers !== 'undefined' && sourceRetryTimers ? sourceRetryTimers.size : 0;
+}
+
+function emitDownloadQueueChanged(extra = {}) {
+  sendToRenderer('download-queue-changed', {
+    ...extra,
+    activeTasksCount: countActiveDownloadTasks(),
+    retryingCount: countRetryingDownloadTasks(),
+  });
+}
 // 说明：这里必须「立即返回」。早期实现写成 `await executeDownload(task)`，
 // 会让一次调用只启动一个任务、并一直阻塞到该任务结束，
 // 导致并发数恒为 1（无论 max_concurrent 设为多少）。
@@ -849,10 +946,10 @@ function pumpQueue() {
     downloadQueueTimer = setTimeout(() => {
       downloadQueueTimer = null;
       pumpQueue();
-      sendToRenderer('download-queue-changed', { queueOnly: true });
+      emitDownloadQueueChanged({ queueOnly: true });
     }, cooldown);
     downloadQueueTimer.unref?.();
-    sendToRenderer('download-queue-changed', { queueOnly: true });
+    emitDownloadQueueChanged({ queueOnly: true });
   }
 }
 
@@ -872,7 +969,7 @@ async function runTask(task) {
       hongguoDownloadReadyAt = Math.max(hongguoDownloadReadyAt, Date.now() + gap);
     }
     activeDownloads = Math.max(0, activeDownloads - 1);
-    sendToRenderer('download-queue-changed', { queueOnly: true });
+    emitDownloadQueueChanged({ queueOnly: true });
     pumpQueue();
   };
   try {
@@ -995,10 +1092,10 @@ function armSourceRetry(task) {
       task.status = 'failed'; task.error = storageError?.error || error.message;
       delete task.retryAt;
       downloadQueue = downloadQueue.filter(t => t.id !== task.id);
-      sendToRenderer('download-queue-changed', {});
+      emitDownloadQueueChanged({});
       return;
     }
-    sendToRenderer('download-queue-changed', {});
+    emitDownloadQueueChanged({});
     pumpQueue();
   }, Math.max(1000, at - Date.now())));
 }
@@ -1034,7 +1131,7 @@ function pauseAllTasks() {
     delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
   }
   downloadQueue = [];
-  try { saveDownloadTasks(); }
+  try { saveDownloadTasks({ notify: false }); }
   catch (error) { restoreQueueTasks(snapshot); throw error; }
   clearTimeout(downloadQueueTimer);
   downloadQueueTimer = null;
@@ -1044,7 +1141,7 @@ function pauseAllTasks() {
     try { task.writer?.destroy(); } catch (_) {}
     delete task.cancelSource; delete task.writer;
   }
-  sendToRenderer('download-queue-changed', {});
+  emitDownloadQueueChanged({ manualPause: true });
   return tasks.length;
 }
 
@@ -1082,7 +1179,7 @@ function resumeAllTasks() {
     clearHongguoSourceBackoff();
     pumpQueue();
   }
-  sendToRenderer('download-queue-changed', {});
+  emitDownloadQueueChanged({});
   return count;
 }
 
@@ -1354,7 +1451,10 @@ async function executeHongguoDownload(task, { releaseNetworkSlot } = {}) {
       await checkNasDirectory(task.nasDestination);
     }
     else {
-      if (task.directoryIdentity) validateDirectoryIdentity(task.directoryIdentity, task.savePath || path.join(downloadDir, filename));
+      if (task.directoryIdentity) {
+        reconcileTaskIdentitySync(task);
+        validateDirectoryIdentity(task.directoryIdentity, task.savePath || path.join(downloadDir, filename));
+      }
       fs.mkdirSync(downloadDir, { recursive: true });
       if (!task.directoryIdentity) {
         task.directoryIdentity = readDirectoryIdentity(downloadDir);
@@ -2281,12 +2381,29 @@ ipcMain.handle('new-dramas-recommend', async (_event, options) => {
   if (proxyStartupFallback) return { success: false, error: '网络代理配置无效，请先在设置中修复或明确关闭代理。', items: [], page: 1, hasMore: false };
   return require('./src/native/hongguo-new-dramas').fetchNewDramaRecommendations(options);
 });
-ipcMain.handle('new-dramas-calendar', async (_event, options) => {
+ipcMain.handle('new-dramas-calendar', async (event, options) => {
   if (proxyStartupFallback) return { success: false, error: '网络代理配置无效，请先在设置中修复或明确关闭代理。', todayKey: '', days: [], unscheduled: [] };
   const accountReadJson = typeof accountController !== 'undefined' && typeof accountController?.readSignedJson === 'function'
     ? (apiPath, params, opts) => accountController.readSignedJson(apiPath, params, opts)
     : null;
-  return require('./src/native/hongguo-new-dramas').fetchNewDramaCalendar({ ...(options || {}), accountReadJson });
+  const opts = options && typeof options === 'object' ? { ...options } : {};
+  const requestId = opts.requestId;
+  const wantProgressive = opts.progressive === true && event?.sender && typeof event.sender.send === 'function';
+  const onUpdate = wantProgressive
+    ? (payload) => {
+        try {
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('new-dramas-calendar-update', { ...payload, requestId });
+          }
+        } catch {}
+      }
+    : null;
+  return require('./src/native/hongguo-new-dramas').fetchNewDramaCalendar({
+    ...opts,
+    progressive: wantProgressive,
+    ...(onUpdate ? { onUpdate } : {}),
+    accountReadJson,
+  });
 });
 ipcMain.handle('new-dramas-reservations', async (_event, options) => {
   if (proxyStartupFallback) return { success: false, error: '网络代理配置无效，请先在设置中修复或明确关闭代理。', items: [], page: 1, hasMore: false };
@@ -2294,6 +2411,11 @@ ipcMain.handle('new-dramas-reservations', async (_event, options) => {
     ? (apiPath, params, opts) => accountController.readSignedJson(apiPath, params, opts)
     : null;
   return require('./src/native/hongguo-new-dramas').fetchNewDramaReservations({ ...(options || {}), accountReadJson });
+});
+ipcMain.handle('new-dramas-prewarm', async () => {
+  if (proxyStartupFallback) return { success: false };
+  const ready = await require('./src/native/hongguo-new-dramas').prewarmNewDramasDevice();
+  return { success: Boolean(ready) };
 });
 
 const normalizeSearchTitle = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
@@ -2425,15 +2547,23 @@ async function searchAtSourcePage(keyword, options = {}) {
   let appFallbackError = '';
   let appSearchSucceededEmpty = false;
   let appPreResults = null;
+  const parsedSeasonKw = watchHistory.seasonTitle(keyword);
+  const seasonBaseQuery = parsedSeasonKw?.explicit && parsedSeasonKw.base && !parsedSeasonKw.invalid
+    ? normalizeSearchTitle(parsedSeasonKw.base)
+    : '';
+  const hasBaseSeasonMatch = items => seasonBaseQuery.length >= 2
+    && items.some(item => normalizeSearchTitle(item.series_title).includes(seasonBaseQuery));
   if (appEnabled || preferAppDuringWebCooldown) {
     try {
       const appDeadline = Math.min(deadline || Date.now() + 8000, Date.now() + 8000);
       const app = await require('./src/native/hongguo-app-search').searchApp(keyword, { page: 1, deadline: appDeadline });
       appSearchCooldownUntil = 0;
-      if (app.results.length && (hasTitleMatch(app.results) || skipWebOnCooldown)) {
+      // 1) 主搜已有标题命中、或官网冷却中、或明确季号查询已命中同系列基名（便于后续 expandSeasons/预告补搜接力）、
+      // 2) 二次补季查询（fuzzy === false）若 App 已返回成功结果，直接返回而不跌落慢速官网窗口。
+      if (app.results.length && (hasTitleMatch(app.results) || skipWebOnCooldown || hasBaseSeasonMatch(app.results) || options?.fuzzy === false)) {
         return { ...app, via: 'app', pageTitle: '', meta: { total: app.results.length, page: 1, hasMore: app.hasMore, relaxed: false } };
       }
-      if (skipWebOnCooldown) {
+      if (skipWebOnCooldown || options?.fuzzy === false) {
         return { ...app, success: true, results: [], via: 'app', channel: 'app', page: 1, total: 0, totalPages: 0, hasMore: false, nextPage: null, cursor: null, pageTitle: '',
           meta: { total: 0, page: 1, hasMore: false, relaxed: false } };
       }
@@ -2640,6 +2770,18 @@ ipcMain.handle('search-series', async (event, keyword, options = {}) => {
   try {
     const deadline = Date.now() + 20000;
     const source = options?.source || 'hongguo';
+    const requestId = options?.requestId;
+    const wantProgressive = options?.progressive === true && requestId !== undefined
+      && event?.sender && typeof event.sender.send === 'function';
+    const onPrimaryResults = wantProgressive
+      ? (payload) => {
+          try {
+            if (!event.sender.isDestroyed()) {
+              event.sender.send('search-series-update', { ...payload, source, requestId });
+            }
+          } catch {}
+        }
+      : null;
     const appSearch = source === 'hongguo' && options?.appSearch !== false ? require('./src/native/hongguo-app-search') : null;
     const expandSeasons = typeof appSearch?.fetchSeriesSeasons === 'function'
       ? (seriesId, opts) => appSearch.fetchSeriesSeasons(seriesId, opts)
@@ -2653,12 +2795,22 @@ ipcMain.handle('search-series', async (event, keyword, options = {}) => {
     const supplementUpcoming = typeof newDramas?.searchUpcomingReservations === 'function'
       ? (kw, opts) => newDramas.searchUpcomingReservations(kw, { ...(opts || {}), accountReadJson })
       : null;
-    return await seriesSearch.searchSeries(
-      keyword,
-      (kw, call) => searchAtSource(kw, { ...options, deadline, ...(call || {}) }),
+    const kwInfo = (() => {
+      try { return require('./src/native/chinese-search').toSimplifiedSearchKeyword(keyword); }
+      catch { return { original: String(keyword || ''), simplified: String(keyword || ''), changed: false }; }
+    })();
+    const searchWith = (kw) => seriesSearch.searchSeries(
+      kw,
+      (q, call) => searchAtSource(q, { ...options, deadline, ...(call || {}) }),
       [],
-      { deadline, expandSeasons, supplementUpcoming }
+      { deadline, expandSeasons, supplementUpcoming, ...(onPrimaryResults ? { onPrimaryResults } : {}) }
     );
+    const primary = await searchWith(kwInfo.simplified);
+    if (kwInfo.changed && primary?.success && (!Array.isArray(primary.results) || primary.results.length === 0) && Date.now() < deadline - 2500) {
+      const fallback = await searchWith(kwInfo.original);
+      if (fallback?.success && Array.isArray(fallback.results) && fallback.results.length > 0) return fallback;
+    }
+    return primary;
   } catch (error) {
     console.error('[Search] 失败:', error.message);
     return { success: false, error: error.message };
@@ -2669,7 +2821,11 @@ ipcMain.handle('search-series-more', async (event, keyword, options = {}) => {
   try {
     if (!Number.isSafeInteger(options?.page) || options.page < 2 || options.page > 50) throw new Error('加载更多页码必须是 2 至 50 的整数');
     const deadline = Date.now() + 12000;
-    return await searchAtSource(keyword, { ...options, deadline, fuzzy: false });
+    const kwInfo = (() => {
+      try { return require('./src/native/chinese-search').toSimplifiedSearchKeyword(keyword); }
+      catch { return { original: String(keyword || ''), simplified: String(keyword || ''), changed: false }; }
+    })();
+    return await searchAtSource(kwInfo.simplified, { ...options, deadline, fuzzy: false });
   } catch (error) {
     return { success: false, results: [], error: error.message, channel: options?.channel || '', cursor: options?.cursor || null };
   }
@@ -3083,13 +3239,17 @@ function readDirectoryIdentity(directory) {
   directory = fs.realpathSync(directory);
   const stat = fs.statSync(directory);
   if (!stat.isDirectory()) throw new Error('下载目录不可用');
-  return { directory, device: stat.dev, ino: stat.ino };
+  const fsId = resolvePersistentFsId(directory, stat.dev);
+  return fsId
+    ? { directory, device: stat.dev, ino: stat.ino, fsId }
+    : { directory, device: stat.dev, ino: stat.ino };
 }
 
 function fileIdentityMatches(identity, file) {
   try {
     const current = readFileIdentity(file);
-    return ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'birthtimeNs', 'contentHash']
+    if (typeof sameFileVolume === 'function' ? !sameFileVolume(identity, current) : identity?.dev !== current.dev) return false;
+    return ['ino', 'size', 'mtimeNs', 'ctimeNs', 'birthtimeNs', 'contentHash']
       .every(key => identity?.[key] === current[key]);
   } catch (_) { return false; }
 }
@@ -3121,9 +3281,11 @@ function legacyFileMatches(task, file) {
 function validateDirectoryIdentity(identity, file) {
   try {
     const stat = fs.lstatSync(identity.directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== identity.device
+    if (!stat.isDirectory() || stat.isSymbolicLink()
       || fs.realpathSync(identity.directory) !== identity.directory
       || fs.realpathSync(path.dirname(file)) !== identity.directory) throw new Error();
+    const currentFsId = resolvePersistentFsId(identity.directory, stat.dev);
+    if (!volumeMatchesIdentity(identity, stat.dev, currentFsId)) throw new Error();
     // shortcut: same path+device can be a fresh replacement; the inode disambiguates on stable-ID filesystems.
     if (Number.isSafeInteger(identity.ino) && identity.ino > 0
       && Number.isSafeInteger(stat.ino) && stat.ino > 0
@@ -3176,6 +3338,7 @@ function fileOwnedByRecord(record, file, recordedPath) {
     // The final file may already be gone while an exact teammate temporary remains.
     return error.code === 'ENOENT';
   }
+  if (record && !record.nasDestination && record.savePath && typeof reconcileTaskIdentitySync === 'function') reconcileTaskIdentitySync(record);
   return record.fileIdentity ? fileIdentityMatches(record.fileIdentity, file) : legacyFileMatches(record, file);
 }
 
@@ -3242,6 +3405,7 @@ function isRecordedMediaFile(target, episode) {
     const taskMatches = task => {
       if (!matches(task.savePath, task.customDir)) return false;
       if (!task.nasDestination && !task.nasTargets?.length && task.directoryIdentity) {
+        if (typeof reconcileTaskIdentitySync === 'function') reconcileTaskIdentitySync(task);
         try { validateDirectoryIdentity(task.directoryIdentity, task.savePath); } catch (_) { return false; }
       }
       return true;
@@ -3349,8 +3513,9 @@ function hasCompleteTaskFile(task, conflicts = null) {
   try {
     if (task.nasDestination) {
       if (!nasDestinationCurrent(task.nasDestination, task.savePath)) return false;
-    } else if (task.directoryIdentity) {
-      validateDirectoryIdentity(task.directoryIdentity, task.savePath);
+    } else if (task.directoryIdentity || task.fileIdentity) {
+      if (typeof reconcileTaskIdentitySync === 'function') reconcileTaskIdentitySync(task);
+      if (task.directoryIdentity) validateDirectoryIdentity(task.directoryIdentity, task.savePath);
     }
     if (!isRegularFile(task.savePath) || fs.statSync(task.savePath).size <= 1024 * 100) return false;
     return task.fileIdentity ? fileIdentityStillSameObject(task.fileIdentity, task.savePath) : legacyFileMatches(task, task.savePath);
@@ -3490,17 +3655,21 @@ async function readDirectoryIdentityAsync(directory) {
   const real = await fsp.realpath(directory);
   const stat = await fsp.stat(real, { bigint: true });
   if (!stat.isDirectory()) throw new Error('下载目录不可用');
-  return { directory: real, device: Number(stat.dev), ino: Number(stat.ino) };
+  const fsId = resolvePersistentFsId(real, stat.dev);
+  return fsId
+    ? { directory: real, device: Number(stat.dev), ino: Number(stat.ino), fsId }
+    : { directory: real, device: Number(stat.dev), ino: Number(stat.ino) };
 }
 
 async function directoryIdentityMismatch(identity, file) {
   try {
     const stat = await fsp.lstat(identity.directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return 'type';
-    if (stat.dev !== identity.device) return 'device';
     const identityPath = await fsp.realpath(identity.directory);
     const parentPath = await fsp.realpath(path.dirname(file));
     if (path.relative(identityPath, parentPath) !== '') return 'path';
+    const currentFsId = resolvePersistentFsId(identityPath, stat.dev);
+    if (!volumeMatchesIdentity(identity, stat.dev, currentFsId)) return 'device';
     if (Number.isSafeInteger(identity.ino) && identity.ino > 0
       && Number.isSafeInteger(stat.ino) && stat.ino > 0
       && stat.ino !== identity.ino) return 'inode';
@@ -3543,6 +3712,9 @@ async function completeTaskFileForList(task, conflicts) {
   if (task.pathConflict) return failed('path-conflict');
   if (conflicts.get(task.savePath)?.has(task)) return failed('task-conflict');
   if (task.nasDestination && !await nasDestinationCurrentAsync(task.nasDestination, task.savePath)) return failed('nas-identity');
+  if (!task.nasDestination && (task.directoryIdentity || task.fileIdentity)) {
+    await reconcileTaskIdentityAsync(task);
+  }
   if (!task.nasDestination && task.directoryIdentity) {
     const mismatch = await directoryIdentityMismatch(task.directoryIdentity, task.savePath);
     if (mismatch) return failed(`directory-${mismatch}`);
@@ -4163,11 +4335,24 @@ ipcMain.handle('cancel-merge', async (event, id) => {
 
 ipcMain.handle('delete-merge-task', async (event, id) => {
   const task = mergeTasks.find(m => m.id === id);
-  if (task?.status === 'running') return { success: false, error: '请先取消合并，再移除记录' };
+  if (isActiveMergeTask(task)) return { success: false, error: '请先取消合并，再移除记录' };
   const previous = mergeTasks;
   mergeTasks = mergeTasks.filter(m => m.id !== id);
   if (!saveMergeTasks()) { mergeTasks = previous; return { success: false, error: '无法保存任务记录' }; }
   return { success: true };
+});
+
+ipcMain.handle('clear-merge-tasks', async () => {
+  const previous = mergeTasks;
+  const { kept, cleared, remaining } = partitionClearableMergeTasks(previous);
+  if (cleared === 0) return { success: true, cleared: 0, remaining };
+  // 仅清理已结束的合并历史记录，绝不删除磁盘视频文件，也不中断进行中/排队中的合并任务。
+  mergeTasks = kept;
+  if (!saveMergeTasks()) {
+    mergeTasks = previous;
+    return { success: false, error: '无法保存任务记录', cleared: 0, remaining: previous.length };
+  }
+  return { success: true, cleared, remaining };
 });
 
 function saveMergeTasks() {
@@ -4267,7 +4452,10 @@ ipcMain.handle('save-playback-position', async (event, seriesId, vidIndex, curre
       });
       sendToRenderer('watch-history-updated', { playbackUpdated: true, seriesId: sid });
     }
-    if (metadata?.syncId && watchHistory.sourceOf(sid) === 'hongguo' && getCurrentSettings().pure_watch_mode !== true) {
+    const currentSettings = getCurrentSettings();
+    const accountSyncAllowed = currentSettings.pure_watch_mode !== true
+      && !(Array.isArray(currentSettings.disabled_modules) && currentSettings.disabled_modules.includes('hongguo_account'));
+    if (metadata?.syncId && watchHistory.sourceOf(sid) === 'hongguo' && accountSyncAllowed) {
       accountController.reportProgress(metadata.syncId, series, Number(vidIndex), Number(currentTime), metadata.duration)
         ?.catch(() => console.warn('[Account] 待同步进度保存失败'));
     }
@@ -4279,7 +4467,10 @@ ipcMain.handle('save-playback-position', async (event, seriesId, vidIndex, curre
 
 ipcMain.handle('get-playback-position', async (event, seriesId) => {
   const sid = String(seriesId);
-  if (getCurrentSettings().pure_watch_mode !== true) {
+  const currentSettings = getCurrentSettings();
+  const accountSyncAllowed = currentSettings.pure_watch_mode !== true
+    && !(Array.isArray(currentSettings.disabled_modules) && currentSettings.disabled_modules.includes('hongguo_account'));
+  if (accountSyncAllowed) {
     const accountResume = accountController.takeResumePosition(sid);
     if (accountResume) return accountResume;
   }
@@ -5265,10 +5456,16 @@ ipcMain.handle('clear-series-playback-cache', async (_event, seriesId) => {
 });
 
 ipcMain.handle('discover-cast-devices', async () => {
+  if (typeof moduleLifecycle !== 'undefined' && moduleLifecycle.isDisabled('dlna_cast')) {
+    return { success: false, error: '局域网投屏模块已关闭，请在设置 → 功能模块中心重新开启' };
+  }
   try { return { success: true, devices: await casting.discover() }; }
   catch { return { success: false, error: '搜索电视失败，请检查局域网连接和防火墙' }; }
 });
 ipcMain.handle('start-casting', async (_event, payload = {}) => {
+  if (typeof moduleLifecycle !== 'undefined' && moduleLifecycle.isDisabled('dlna_cast')) {
+    return { success: false, error: '局域网投屏模块已关闭，请在设置 → 功能模块中心重新开启' };
+  }
   if (castBusy) return { success: false, error: '正在连接电视，请稍候', ...casting.status() };
   castBusy = true;
   let pinned, pinnedFile, released = false;
@@ -6327,6 +6524,7 @@ function scheduleSeriesTextExport({ seriesId, seriesTitle, episodes, kinds, requ
       const task = downloadTasks.find(item => String(item.hongguoInfo?.series_id) === sid
         && String(item.hongguoInfo?.vid) === String(ep.vid));
       if (task?.savePath) {
+        if (!task.nasDestination) reconcileTaskIdentitySync(task);
         return {
           id: task.id,
           vid: String(task.hongguoInfo.vid),
@@ -6659,7 +6857,9 @@ const historyService = createHistoryService({
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
-    sendToRenderer('navigate', { page: 'history' });
+    if (typeof moduleLifecycle === 'undefined' || moduleLifecycle.isEnabled('watch_history')) {
+      sendToRenderer('navigate', { page: 'history' });
+    }
   },
 });
 const historySequelCache = historyService.sequelCache;
@@ -6760,7 +6960,7 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0];
 });
 
-const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'max_concurrent_transcode', 'download_quality', 'download_codec', 'download_encoder', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'app_update_concurrency', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
+const SETTINGS_KEYS = ['root', 'name_format', 'max_concurrent', 'max_concurrent_transcode', 'download_quality', 'download_codec', 'download_encoder', 'download_allow_lower_quality', 'download_metadata', 'export_text', 'auto_delete_watched', 'compat_mode', 'background_compat_transcode', 'lights_off_mode', 'pure_watch_mode', 'disabled_modules', 'module_preset', 'tray_enabled', 'mouse_passthrough_key', 'auto_next_season', 'taste_prefer_tags', 'taste_block_tags', 'disliked_series_ids', 'fast_conversion', 'cache_next_episode', 'playback_source_order', 'playback_disabled_sources', 'picture_in_picture_mode', 'stealth_wake_region', 'show_danmaku_controls', 'app_updates_enabled', 'app_update_concurrency', 'watch_updates_enabled', 'watch_sequels_enabled', 'watch_notifications_enabled', 'search_app_enabled', 'proxy_enabled', 'proxy_mode', 'proxy_host', 'proxy_port', 'proxy_username', 'proxy_password'];
 
 function normalizeTextExportKinds(value) {
   return { danmaku: value?.danmaku === true, comments: value?.comments === true, reviews: value?.reviews === true };
@@ -6778,6 +6978,8 @@ function applyEditableSettings(current, incoming) {
   if (Object.prototype.hasOwnProperty.call(source, 'fast_conversion') && typeof source.fast_conversion !== 'boolean') throw new Error('显卡加速设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'lights_off_mode') && typeof source.lights_off_mode !== 'boolean') throw new Error('关灯模式设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'pure_watch_mode') && typeof source.pure_watch_mode !== 'boolean') throw new Error('纯刷剧模式设置必须为开关值');
+  if (Object.prototype.hasOwnProperty.call(source, 'disabled_modules') && !Array.isArray(source.disabled_modules)) throw new Error('功能模块开关列表格式无效');
+  if (Object.prototype.hasOwnProperty.call(source, 'module_preset') && !['full', 'minimal_watch', 'downloader', 'desk_stealth', 'custom'].includes(source.module_preset)) throw new Error('不支持的功能模块预设');
   if (Object.prototype.hasOwnProperty.call(source, 'download_allow_lower_quality') && typeof source.download_allow_lower_quality !== 'boolean') throw new Error('下载画质自动降级设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'background_compat_transcode') && typeof source.background_compat_transcode !== 'boolean') throw new Error('后台预转码设置必须为开关值');
   if (Object.prototype.hasOwnProperty.call(source, 'tray_enabled') && typeof source.tray_enabled !== 'boolean') throw new Error('托盘常驻设置必须为开关值');
@@ -6826,6 +7028,13 @@ function applyEditableSettings(current, incoming) {
   if (Object.prototype.hasOwnProperty.call(source, 'disliked_series_ids')) {
     merged.disliked_series_ids = [...new Set((Array.isArray(source.disliked_series_ids) ? source.disliked_series_ids : [])
       .map(id => String(id || '').trim()).filter(id => /^\d{4,30}$/.test(id)))].slice(0, 300);
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'disabled_modules')) {
+    const validModIds = new Set(['discover_browse', 'hot_feed', 'new_dramas', 'immersive_feed', 'search_resolve', 'watch_history', 'danmaku_community', 'playback_enhance', 'dlna_cast', 'stealth_desk', 'my_library_nav', 'sidebar_quick_tools', 'download_suite', 'hongguo_account', 'multi_sources', 'diagnostics_ai', 'updates_announcements']);
+    merged.disabled_modules = [...new Set(source.disabled_modules.filter(id => typeof id === 'string' && validModIds.has(id)))];
+  }
+  if (Object.prototype.hasOwnProperty.call(source, 'module_preset')) {
+    merged.module_preset = source.module_preset;
   }
   if (Object.prototype.hasOwnProperty.call(source, 'stealth_wake_region')) merged.stealth_wake_region = validateStealthWakeRegion(source.stealth_wake_region);
   if (Object.prototype.hasOwnProperty.call(source, 'export_text')) merged.export_text = normalizeTextExportKinds(source.export_text);
@@ -7036,7 +7245,8 @@ async function saveSettings(settings) {
     const hasPassthroughChange = Object.prototype.hasOwnProperty.call(settings || {}, 'mouse_passthrough_key')
       && merged.mouse_passthrough_key !== current.mouse_passthrough_key;
     const prevPassthroughKey = current.mouse_passthrough_key;
-    if (hasPassthroughChange && typeof desktopUx !== 'undefined') {
+    const stealthDeskOnForSave = typeof moduleLifecycle === 'undefined' || moduleLifecycle.isEnabled('stealth_desk', merged);
+    if (hasPassthroughChange && stealthDeskOnForSave && typeof desktopUx !== 'undefined') {
       const ptRes = desktopUx.syncPassthroughKey(merged.mouse_passthrough_key);
       if (!ptRes?.success) throw new Error(ptRes?.error || '快捷键设置失败');
     }
@@ -7071,7 +7281,10 @@ async function saveSettings(settings) {
     }
     invalidateSeriesProgress();
     if (merged.app_updates_enabled === false) { updateDownloadGeneration++; appUpdateInstaller?.cancel(); }
-    if (typeof desktopUx !== 'undefined') {
+    if (typeof moduleLifecycle !== 'undefined' && Object.prototype.hasOwnProperty.call(settings || {}, 'disabled_modules')) {
+      moduleLifecycle.sync(current.disabled_modules || [], latest.disabled_modules || []);
+    }
+    if (typeof desktopUx !== 'undefined' && (typeof moduleLifecycle === 'undefined' || moduleLifecycle.isEnabled('stealth_desk', latest))) {
       desktopUx?.syncTraySetting?.(latest.tray_enabled === true);
     }
     if (wasCheckingUpdates !== (merged.app_updates_enabled !== false)) {
@@ -7094,7 +7307,7 @@ async function saveSettings(settings) {
       }
     }
     if (typeof pumpQueue === 'function') pumpQueue();
-    if (typeof sendToRenderer === 'function') sendToRenderer('download-queue-changed', {});
+    if (typeof emitDownloadQueueChanged === 'function') emitDownloadQueueChanged({});
     const wasFallback = proxyStartupFallback;
     proxyStartupFallback = false;
     if (wasFallback) ensureBackgroundSchedules();
@@ -7179,8 +7392,11 @@ function isDeletedLocalSubdirectory(identity, savePath) {
   }
   try {
     const parentStat = fs.lstatSync(parent);
-    if (!parentStat.isDirectory() || parentStat.isSymbolicLink() || parentStat.dev !== identity.device) return false;
-    if (fs.realpathSync(saveParent) !== fs.realpathSync(parent)) return false;
+    if (!parentStat.isDirectory() || parentStat.isSymbolicLink()) return false;
+    const realParent = fs.realpathSync(parent);
+    if (fs.realpathSync(saveParent) !== realParent) return false;
+    const parentFsId = resolvePersistentFsId(realParent, parentStat.dev);
+    if (!volumeMatchesIdentity(identity, parentStat.dev, parentFsId)) return false;
     if (path.basename(saveDir) !== path.basename(identity.directory)) return false;
   } catch (_) {
     return false;
@@ -7190,6 +7406,9 @@ function isDeletedLocalSubdirectory(identity, savePath) {
 
 /** 单任务与单集共用：文件及其临时产物必须归目标记录独占。 */
 async function validateNasDeletion(tasks, paths = []) {
+  for (const task of tasks) {
+    if (!task.nasDestination) reconcileTaskIdentitySync(task);
+  }
   const expected = tasks.map(task => ({ task, savePath: task.savePath, destination: task.nasDestination, directoryIdentity: task.directoryIdentity }));
   const directories = [...new Map([...paths, ...tasks.map(task => task.savePath)].filter(Boolean)
     .map(file => [path.dirname(file), file])).values()].map(file => {
@@ -7303,16 +7522,16 @@ function removeFinishedRecords(seriesId, saveChanges = false) {
   const ids = downloadTasks.filter(task => (seriesId == null || String(task.hongguoInfo?.series_id) === String(seriesId)) && !isTaskInFlight(task) && !hasPendingTemporaries(task)
     && (task.status === 'completed' || Array.isArray(task.temporaryDownloads) && task.temporaryDownloads.length === 0)
     && task.savePath && episodeFilePaths(task.savePath).every(file => !fs.existsSync(file))).map(task => task.id);
-  if (ids.length || saveChanges) dropTaskRecords(ids);
+  if (ids.length || saveChanges) dropTaskRecords(ids, false, { manualPause: Boolean(saveChanges) });
 }
 
 /** 删掉一组任务记录（从内存与队列中移除） */
-function dropTaskRecords(ids, keepFiles = false) {
+function dropTaskRecords(ids, keepFiles = false, options = {}) {
   const set = new Set(ids.filter(id => !downloadTasks.some(task => task.id === id && (isTaskInFlight(task) || !keepFiles && hasPendingTemporaries(task)))));
   const previousTasks = downloadTasks, previousQueue = downloadQueue;
   downloadTasks = downloadTasks.filter((t) => !set.has(t.id));
   downloadQueue = downloadQueue.filter((t) => !set.has(t.id));
-  try { saveDownloadTasks(); }
+  try { saveDownloadTasks({ manualPause: Boolean(options?.manualPause) }); }
   catch (error) { downloadTasks = previousTasks; downloadQueue = previousQueue; throw error; }
   return previousTasks.length - downloadTasks.length;
 }
@@ -7321,6 +7540,7 @@ async function deleteTaskRecords(taskIds, options) {
   const deleteFiles = options?.deleteFiles === true;
   let freed = 0, failed = 0, fileCount = 0, count = 0;
   let cancelledRetries = false;
+  let stoppedActive = false;
   const removed = [], errors = [], warnings = [];
   const prepared = [];
   for (const id of new Set(taskIds)) {
@@ -7333,6 +7553,7 @@ async function deleteTaskRecords(taskIds, options) {
       cancelledRetries = cancelScheduledRetries([task]) || cancelledRetries;
       clearSourceRetry(task);
       if (isTaskInFlight(task)) {
+        stoppedActive = true;
         await stopTaskAndWait(task);
         if (!downloadTasks.includes(task) || isTaskInFlight(task) || task.cancelled === false || task.retryAt) {
           errors.push('任务状态已变化，已保留文件和记录，请重试'); continue;
@@ -7359,7 +7580,8 @@ async function deleteTaskRecords(taskIds, options) {
       removed.push(id);
     } catch (error) { errors.push(error.message); }
   }
-  try { if (removed.length || cancelledRetries) count = dropTaskRecords(removed, !deleteFiles); }
+  const manualPause = stoppedActive || cancelledRetries;
+  try { if (removed.length || cancelledRetries) count = dropTaskRecords(removed, !deleteFiles, { manualPause }); }
   catch (error) { errors.push(`任务记录保存失败，原记录已保留：${error.message}${cancelledRetries ? '；自动重试取消状态未保存' : ''}`); }
   return { success: errors.length === 0, count, fileCount, freed, failed, warning: warnings.length ? [...new Set(warnings)].join('；') : undefined, error: errors.length ? [...new Set(errors)].join('；') : undefined };
 }
@@ -7451,14 +7673,14 @@ async function deleteEpisodeFile(seriesId, vidIndex, validateBeforeDelete) {
     const cancelledRetries = cancelScheduledRetries(tasks);
     const result = await removeEpisodeFiles(ownedPaths, tasks, validateBeforeDelete);
     if (result.warning || result.failed) {
-      try { if (cancelledRetries) dropTaskRecords([]); }
+      try { if (cancelledRetries) dropTaskRecords([], false, { manualPause: true }); }
       catch (error) { return { ...result, success: false, error: `任务记录保存失败，原记录已保留：${error.message}${cancelledRetries ? '；自动重试取消状态未保存' : ''}` }; }
       return { ...result, success: false,
         error: [result.warning, result.failed ? '文件删除失败，任务记录已保留' : ''].filter(Boolean).join('；') || undefined };
     }
     const ids = tasks.filter(task => task.savePath && ownsEpisodeFiles(task.savePath, tasks)
       && !hasPendingTemporaries(task) && episodeFilePaths(task.savePath).every(file => !fs.existsSync(file))).map(task => task.id);
-    try { if (ids.length || cancelledRetries) dropTaskRecords(ids); }
+    try { if (ids.length || cancelledRetries) dropTaskRecords(ids, false, { manualPause: cancelledRetries }); }
     catch (error) { return { ...result, success: false, error: `文件清理已执行；任务记录保存失败，原记录已保留：${error.message}${cancelledRetries ? '；自动重试取消状态未保存' : ''}` }; }
     return { ...result, success: true, error: undefined };
   } catch (error) {
@@ -7617,15 +7839,15 @@ ipcMain.handle('stop-download', async (event, taskId) => {
   if (!task) return { success: false, error: '任务不存在' };
 
   const snapshot = snapshotQueueTasks([task]);
+  clearSourceRetry(task);
   task.cancelled = true;
   delete task.retryAt; delete task.sourceRetries; delete task.sourceRetryLimit;
   task.status = 'stopped';
   task.error = '';
   task.endTime = Date.now();
   downloadQueue = downloadQueue.filter(item => item.id !== task.id);
-  try { saveDownloadTasks(); }
+  try { saveDownloadTasks({ manualPause: true }); }
   catch (error) { restoreQueueTasks(snapshot); throw error; }
-  clearSourceRetry(task);
   if (task.cancelSource) { try { task.cancelSource.cancel('用户停止下载'); } catch (_) {} }
   if (task.writer) { try { task.writer.destroy(); } catch (_) {} }
   delete task.cancelSource;
@@ -7712,11 +7934,40 @@ ipcMain.handle('resume-all', async () => {
 ipcMain.handle('get-queue-status', async () => ({
   active: activeDownloads,
   queued: downloadQueue.length,
+  activeTasksCount: countActiveDownloadTasks(),
+  retryingCount: countRetryingDownloadTasks(),
   maxConcurrent: MAX_CONCURRENT_DOWNLOADS,
   postProcessing: activePostProcessing,
   maxConcurrentTranscode: MAX_CONCURRENT_TRANSCODES,
   cooldownUntil: hongguoDownloadReadyAt > Date.now() ? hongguoDownloadReadyAt : 0,
 }));
+
+let postDownloadQuitTimer = null;
+function hasPendingWorkBlockingAutoQuit() {
+  return countActiveDownloadTasks() > 0
+    || countRetryingDownloadTasks() > 0
+    || Boolean(batchMergeState?.running)
+    || mergeTasks.some(isActiveMergeTask);
+}
+
+// 下载完成后轻自动操作：仅安全退出当前应用（严禁休眠/关机等系统电源命令）
+ipcMain.handle('quit-app-after-downloads', async () => {
+  if (hasPendingWorkBlockingAutoQuit()) {
+    if (postDownloadQuitTimer) {
+      clearTimeout(postDownloadQuitTimer);
+      postDownloadQuitTimer = null;
+    }
+    return { success: false, error: '当前仍有下载、自动重试或合并任务在进行，已取消自动关闭' };
+  }
+  if (postDownloadQuitTimer) return { success: true };
+  // 走标准 app.quit()，经过 before-quit 完成所有持久化刷盘与 SQLite 安全关闭；延迟窗口内二次复核防竞态。
+  postDownloadQuitTimer = setTimeout(() => {
+    postDownloadQuitTimer = null;
+    if (hasPendingWorkBlockingAutoQuit()) return;
+    app.quit();
+  }, 50);
+  return { success: true };
+});
 
 ipcMain.handle('open-folder', async (event, taskId) => {
   const task = downloadTasks.find((t) => t.id === taskId);
@@ -7737,6 +7988,7 @@ ipcMain.handle('open-folder', async (event, taskId) => {
 
   if (task.customDir && fs.existsSync(task.customDir)) {
     try {
+      reconcileTaskIdentitySync(task);
       if (task.directoryIdentity) validateDirectoryIdentity(task.directoryIdentity, task.savePath || path.join(task.customDir, 'directory-check'));
       const stat = fs.lstatSync(task.customDir);
       if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error();
@@ -7745,7 +7997,10 @@ ipcMain.handle('open-folder', async (event, taskId) => {
     return { success: true };
   }
   if (task.savePath && fs.existsSync(task.savePath)) {
-    try { if (task.directoryIdentity) validateDirectoryIdentity(task.directoryIdentity, task.savePath); }
+    try {
+      reconcileTaskIdentitySync(task);
+      if (task.directoryIdentity) validateDirectoryIdentity(task.directoryIdentity, task.savePath);
+    }
     catch (_) { return { success: false, error: '下载目录不可用或挂载已变化，已保留文件和任务记录；请确认原目录后重试' }; }
     const stat = fs.lstatSync(task.savePath);
     if (stat.isSymbolicLink()) return { success: false, error: '路径不存在' };
@@ -8215,13 +8470,26 @@ const desktopUx = createDesktopUxController({
   },
   iconPath: path.join(__dirname, 'build', 'icon.png'),
   appTitle: APP_TITLE,
+  isEnabled: () => typeof moduleLifecycle === 'undefined' || moduleLifecycle.isEnabled('stealth_desk'),
 });
+const STEALTH_DESK_DISABLED_ERROR = '摸鱼小窗与桌面效率模块已关闭，请在设置 → 功能模块中心开启';
+const isStealthDeskDisabled = () => typeof moduleLifecycle !== 'undefined' && moduleLifecycle.isDisabled('stealth_desk');
 ipcMain.handle('get-window-opacity', () => desktopUx.getOpacity());
-ipcMain.handle('set-window-opacity', (_event, value) => desktopUx.setOpacity(value));
+ipcMain.handle('set-window-opacity', (_event, value) => {
+  if (isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
+  return desktopUx.setOpacity(value);
+});
 ipcMain.handle('get-mouse-passthrough', () => desktopUx.getMousePassthrough());
-ipcMain.handle('set-mouse-passthrough', (_event, enabled) => desktopUx.setMousePassthrough(enabled));
-ipcMain.handle('toggle-mouse-passthrough', () => desktopUx.toggleMousePassthrough());
+ipcMain.handle('set-mouse-passthrough', (_event, enabled) => {
+  if (enabled && isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
+  return desktopUx.setMousePassthrough(enabled);
+});
+ipcMain.handle('toggle-mouse-passthrough', () => {
+  if (isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
+  return desktopUx.toggleMousePassthrough();
+});
 ipcMain.handle('set-mouse-passthrough-key', (_event, key) => {
+  if (isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
   const result = settingsSaveQueue.then(() => desktopUx.setMousePassthroughKey(key))
     .catch(error => ({ success: false, error: safeErrorText(error?.message || '快捷键设置失败') }));
   settingsSaveQueue = result.then(() => {});
@@ -8230,6 +8498,7 @@ ipcMain.handle('set-mouse-passthrough-key', (_event, key) => {
 ipcMain.handle('set-keep-awake', (_event, enabled) => desktopUx.setKeepAwake(enabled));
 ipcMain.handle('get-portrait-fit', () => desktopUx.getPortraitFit());
 ipcMain.handle('fit-portrait-window', (_event, payload) => {
+  if (!payload?.restore && isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
   try { return desktopUx.fitPortraitWindow(payload); }
   catch (error) { return { success: false, error: safeErrorText(error?.message || '窗口贴合失败') }; }
 });
@@ -8237,13 +8506,20 @@ ipcMain.handle('save-video-screenshot', async (_event, payload) => {
   try { return await desktopUx.saveVideoScreenshot(payload); }
   catch (error) { return { success: false, error: safeErrorText(error?.message || '截图保存失败') }; }
 });
-ipcMain.handle('hide-to-tray', () => desktopUx.hideToTray());
+ipcMain.handle('hide-to-tray', () => {
+  if (isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
+  return desktopUx.hideToTray();
+});
 ipcMain.handle('search-suggest', async (_event, keyword) => {
   try {
     const accountReadJson = typeof accountController !== 'undefined' && typeof accountController?.readSignedJson === 'function'
       ? (apiPath, params, opts) => accountController.readSignedJson(apiPath, params, opts)
       : null;
-    return await fetchSearchSuggest(keyword, { accountReadJson });
+    const kwInfo = (() => {
+      try { return require('./src/native/chinese-search').toSimplifiedSearchKeyword(keyword); }
+      catch { return { original: String(keyword || ''), simplified: String(keyword || ''), changed: false }; }
+    })();
+    return await fetchSearchSuggest(kwInfo.simplified, { accountReadJson });
   } catch {
     return { success: true, items: [] };
   }
@@ -8287,6 +8563,7 @@ const bossKey = createBossKeyController({ globalShortcut, getWindows: () => Base
   dock: process.platform === 'darwin' ? app.dock : undefined });
 ipcMain.handle('get-boss-key-state', () => bossKey.getState());
 ipcMain.handle('set-boss-key', (_event, value) => {
+  if (isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
   const result = settingsSaveQueue.then(() => {
     const normalizedBoss = require('./src/native/boss-key').normalizeBossKey(value);
     const passthroughState = desktopUx.getMousePassthrough();
@@ -8304,6 +8581,7 @@ ipcMain.handle('set-boss-key', (_event, value) => {
   return result;
 });
 app.on('will-quit', () => {
+  moduleLifecycle?.dispose?.();
   strategyHub?.dispose?.();
   clearGroupMovies();
   bossKey.dispose();
@@ -8337,6 +8615,7 @@ ipcMain.handle('set-window-buttons-visible', (event, visible) => {
 });
 ipcMain.handle('set-stealth-mode', async (event, enabled) => {
   if (!mainWindow || event.sender !== mainWindow.webContents || typeof enabled !== 'boolean') return { success: false, error: '无法切换小窗' };
+  if (enabled && isStealthDeskDisabled()) return { success: false, error: STEALTH_DESK_DISABLED_ERROR };
   if (enabled && (mainWindow.isFullScreen() || layoutChanging)) return { success: false, error: '请先退出全屏，再开启隐身小窗' };
   try {
     episodePanel.close();
@@ -8454,13 +8733,20 @@ function createWindow() {
   const contents = mainWindow.webContents;
 
   mainWindow.setMenuBarVisibility(false);
-  mainWindow.on('close', event => { desktopUx.handleWindowClose(event); });
+  mainWindow.on('close', event => {
+    if (!isStealthDeskDisabled()) desktopUx.handleWindowClose(event);
+  });
   mainWindow.on('closed', () => { desktopUx.onWindowClosed(); });
   mainWindow.on('resize', syncMainWindowScale);
   mainWindow.on('enter-full-screen', syncMainWindowScale);
   mainWindow.on('leave-full-screen', syncMainWindowScale);
   mainWindow.webContents.on('did-finish-load', syncMainWindowScale);
   mainWindow.webContents.on('zoom-changed', (_event, direction) => changeMainWindowZoom(direction));
+  attachContextMenu(contents, {
+    Menu,
+    getLanguage: () => nativeLanguage || app.getLocale?.() || 'zh-CN',
+    getWindow: () => (stealth?.enabled ? undefined : mainWindow),
+  });
   syncMainWindowScale();
   rendererSecurity.protectWindow(mainWindow);
   attachFloatingPlayerWindow(mainWindow, {
@@ -8565,22 +8851,35 @@ app.on('web-contents-created', (_event, contents) => {
   contents.session.setPermissionCheckHandler((webContents, permission, _origin, details) => allowed(webContents, permission, details));
 });
 
-let sourcePackTimerStarted = false;
-let watchHistoryTimerStarted = false;
+const moduleLifecycle = typeof createModuleLifecycle === 'function' ? createModuleLifecycle({
+  getSettings: () => getCurrentSettings(),
+  isProxyFallback: () => proxyStartupFallback,
+  refreshWatchHistory: () => refreshWatchHistory(),
+  getSourcePacks: () => appSourcePacks,
+  onSourcePackChecked: result => sendToRenderer('source-pack-status', formatSourcePackStatus(result)),
+  getStrategyHub: () => strategyHub,
+  getStealth: () => stealth,
+  getDesktopUx: () => desktopUx,
+  getBossKey: () => bossKey,
+  syncMainWindowScale: () => syncMainWindowScale(),
+  closeCasting: () => { try { castingService?.close?.(); } catch (_) {} },
+  cancelAppUpdate: () => { updateDownloadGeneration++; appUpdateInstaller?.cancel?.(); },
+  pauseActiveDownloads: () => {
+    try {
+      if (downloadRuns.size || downloadQueue.length || sourceRetryTimers.size) pauseAllTasks();
+    } catch (_) {}
+  },
+}) : {
+  isDisabled: () => false,
+  isEnabled: () => true,
+  startDeferred: () => {},
+  ensureBackgroundSchedules: () => {},
+  sync: () => ({ actions: [] }),
+  dispose: () => {},
+};
+
 function ensureBackgroundSchedules() {
-  if (proxyStartupFallback) return;
-  if (appSourcePacks && !sourcePackTimerStarted) {
-    sourcePackTimerStarted = true;
-    void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', formatSourcePackStatus(result))).catch(() => {});
-    setInterval(() => {
-      if (!proxyStartupFallback) void appSourcePacks.check().then(result => sendToRenderer('source-pack-status', formatSourcePackStatus(result))).catch(() => {});
-    }, 6 * 60 * 60 * 1000).unref();
-  }
-  if (!watchHistoryTimerStarted) {
-    watchHistoryTimerStarted = true;
-    setTimeout(() => { if (!proxyStartupFallback) void refreshWatchHistory(); }, 10000).unref();
-    setInterval(() => { if (!proxyStartupFallback) void refreshWatchHistory(); }, 15 * 60 * 1000).unref();
-  }
+  moduleLifecycle.ensureBackgroundSchedules();
 }
 
 if (hasSingleInstanceLock) app.whenReady().then(async () => {
@@ -8620,7 +8919,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     stageMs.proxy = Date.now() - tMark;
     proxyStartupFallback = proxyStartup.fallback;
     if (proxyStartup.fallback) console.warn('[Proxy] 启动代理不可用，已临时直连:', proxyStartup.reason);
-    else {
+    else if (moduleLifecycle.isEnabled('download_suite', settings)) {
       // 启动后自动接着跑「等待中」的任务（上次未下完的队列），无需手动点启动
       // Automatic source retries scheduled before the app closed continue on the same schedule.
       for (const task of downloadTasks) if (task.status === 'failed' && task.retryAt) armSourceRetry(task);
@@ -8642,7 +8941,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
     });
 
     if (process.platform === 'darwin') {
-      app.setAboutPanelOptions?.({ applicationVersion: APP_VERSION.replace(/^(\d+\.\d+)\.0$/, '$1'), version: '' });
+      app.setAboutPanelOptions?.({ applicationVersion: APP_VERSION, version: '' });
       const systemLanguage = app.getPreferredSystemLanguages?.()[0] || app.getLocale();
       applyInterfaceLanguage(/^zh(?:[-_.@]|$)/i.test(systemLanguage) ? 'zh-CN' : /^vi(?:[-_.@]|$)/i.test(systemLanguage) ? 'vi' : 'en');
     }
@@ -8664,8 +8963,7 @@ if (hasSingleInstanceLock) app.whenReady().then(async () => {
       try { setDeviceIdentityFile(path.join(app.getPath('userData'), 'danmaku-client.json')); } catch (_) {}
       try { getCompatDir(); } catch (_) {}
       void cleanupMergeTempsDeferred();
-      try { bossKey.start(); } catch (_) {}
-      try { desktopUx.start(); } catch (_) {}
+      try { moduleLifecycle.startDeferred(); } catch (_) {}
       try {
         const { createSourcePackService } = require('./src/native/source-pack');
         const bundledPath = path.join(__dirname, 'source-packs', 'hongguo-playback.pack.json');
